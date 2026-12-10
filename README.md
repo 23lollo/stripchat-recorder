@@ -100,8 +100,13 @@ On Windows you can double-click `start_gui.bat`. The window has one screen:
 - The list shows status, auto record, recording time, total size and last file.
   Select a model, then Record now, Stop, toggle auto record, open its folder,
   open **Settings** or remove it. **Settings** shows quality, maximum duration,
-  save folder, totals and recent live/offline changes for that model. **< Back**
-  returns to the list.
+  save folder, keep files, delete older, totals and recent live/offline changes
+  for that model. **< Back** returns to the list.
+
+**Keep files** keeps only the newest N recordings of a model; 0 keeps all.
+**Delete older** removes a model's files older than X days; 0 never deletes.
+The check runs after a recording ends and every five minutes. The `.mp4` and its
+`.ts` count as one recording.
 
 The gear in the header opens **Settings**. It holds the save folder with
 **Browse** and **Open**, the quality, the check interval, the maximum recording
@@ -134,7 +139,8 @@ recordings.
 
 A recorder that stays alive but writes nothing for three minutes is killed and
 started again, at most twice; after that auto record turns off and the activity
-panel says why.
+panel says why. The remaining time of **Max recording** carries over to the new
+run, so a restart does not extend the limit.
 
 A followed model with auto record on is started again after a short cooldown,
 also after a failed start such as an advert loop. A run stopped by **Max

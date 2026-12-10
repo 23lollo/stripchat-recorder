@@ -190,6 +190,7 @@ struct Job {
     id: String,
     target: String,
     quality: String,
+    max_minutes: f64,
     out: PathBuf,
     pid: u32,
     started_ms: u64,
@@ -259,6 +260,8 @@ struct JobRecord {
     id: String,
     target: String,
     quality: String,
+    #[serde(default)]
+    max_minutes: f64,
     out: String,
     pid: u32,
     started_ms: u64,
@@ -287,6 +290,8 @@ struct WatchDraft {
     quality: Option<String>,
     max_enabled: bool,
     max_value: f64,
+    keep_files: u32,
+    keep_days: u32,
     custom_out: bool,
     folder: String,
 }
@@ -300,6 +305,8 @@ impl WatchDraft {
                 .max_minutes
                 .or((global_max > 0.0).then_some(global_max))
                 .unwrap_or(60.0),
+            keep_files: watch.keep_files.unwrap_or(0),
+            keep_days: watch.keep_days.unwrap_or(0),
             custom_out: watch.out.is_some(),
             folder: watch.out.clone().unwrap_or_default(),
         }
@@ -340,6 +347,8 @@ struct Watch {
     cooldown_until: Option<Instant>,
     quality: Option<String>,
     max_minutes: Option<f64>,
+    keep_files: Option<u32>,
+    keep_days: Option<u32>,
     out: Option<String>,
 }
 
@@ -354,6 +363,10 @@ struct WatchRecord {
     quality: Option<String>,
     #[serde(default)]
     max_minutes: Option<f64>,
+    #[serde(default)]
+    keep_files: Option<u32>,
+    #[serde(default)]
+    keep_days: Option<u32>,
     #[serde(default)]
     out: Option<String>,
 }
@@ -440,6 +453,7 @@ struct RecorderApp {
     part_rx: Option<Receiver<String>>,
     parts_again: bool,
     parts_at: Option<Instant>,
+    retention_at: Option<Instant>,
     closing_at: Option<Instant>,
     watch_totals: HashMap<String, ModelTotals>,
     history: Vec<HistoryEvent>,
@@ -484,6 +498,7 @@ impl RecorderApp {
             part_rx: None,
             parts_again: false,
             parts_at: None,
+            retention_at: None,
             closing_at: None,
             watch_totals: HashMap::new(),
             history: Vec::new(),
@@ -1366,6 +1381,28 @@ impl RecorderApp {
                     }
                 });
                 ui.end_row();
+
+                ui.label("Keep files").on_hover_text(
+                    "Keep only the newest N files of this model; older ones are deleted.",
+                );
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut draft.keep_files).range(0..=1000));
+                    ui.label(RichText::new("0 = all").small().color(pal.muted));
+                });
+                ui.end_row();
+
+                ui.label("Delete older").on_hover_text(
+                    "Delete this model's files older than this; 0 keeps them.",
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut draft.keep_days)
+                            .range(0..=3650)
+                            .suffix(" days"),
+                    );
+                    ui.label(RichText::new("0 = never").small().color(pal.muted));
+                });
+                ui.end_row();
             });
         ui.horizontal(|ui| {
             if ui
@@ -1382,6 +1419,8 @@ impl RecorderApp {
             {
                 draft.quality = None;
                 draft.max_enabled = false;
+                draft.keep_files = 0;
+                draft.keep_days = 0;
                 draft.custom_out = false;
                 draft.folder.clear();
                 apply = true;
@@ -1396,14 +1435,20 @@ impl RecorderApp {
         let new_max = draft.max_enabled.then_some(draft.max_value);
         let new_out = (draft.custom_out && !draft.folder.trim().is_empty())
             .then(|| draft.folder.trim().to_string());
+        let new_keep = (draft.keep_files > 0).then_some(draft.keep_files);
+        let new_days = (draft.keep_days > 0).then_some(draft.keep_days);
         if apply
             && (draft.quality != watch.quality
                 || new_max != watch.max_minutes
+                || new_keep != watch.keep_files
+                || new_days != watch.keep_days
                 || new_out != watch.out)
         {
             if let Some(watched) = self.watch_mut(&watch.username) {
                 watched.quality = draft.quality.clone();
                 watched.max_minutes = new_max;
+                watched.keep_files = new_keep;
+                watched.keep_days = new_days;
                 watched.out = new_out;
             }
             self.next_poll = None;
@@ -1510,6 +1555,8 @@ impl RecorderApp {
             cooldown_until: None,
             quality: None,
             max_minutes: None,
+            keep_files: None,
+            keep_days: None,
             out: None,
         });
         self.watches.sort_by(|a, b| {
@@ -1728,6 +1775,7 @@ impl RecorderApp {
                     id: id.clone(),
                     target,
                     quality: quality.clone(),
+                    max_minutes,
                     out,
                     pid,
                     started_ms: now,
@@ -1757,11 +1805,16 @@ impl RecorderApp {
     }
 
     fn start_watch_recording(&mut self, username: &str, auto: bool) {
+        self.start_watch_run(username, auto, None);
+    }
+
+    /// `max_override` keeps the remaining time after a restart.
+    fn start_watch_run(&mut self, username: &str, auto: bool, max_override: Option<f64>) {
         let Some(watch) = self.watch_by_key(username).cloned() else {
             return;
         };
         let quality = self.watch_quality(&watch);
-        let max_minutes = self.watch_max_minutes(&watch);
+        let max_minutes = max_override.unwrap_or_else(|| self.watch_max_minutes(&watch));
         let segment = self.segment;
         let out = self.watch_base(&watch);
         if self.spawn_job(
@@ -2101,6 +2154,7 @@ impl RecorderApp {
                     }
                 ),
             );
+            self.apply_retention(&target);
         }
         if changed {
             self.prune_jobs();
@@ -2109,6 +2163,17 @@ impl RecorderApp {
 
         self.restart_stalled();
         self.guard_disk();
+
+        if self
+            .retention_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(300))
+        {
+            self.retention_at = Some(Instant::now());
+            for watch in self.watches.clone() {
+                self.apply_retention(&watch.username);
+            }
+        }
+
         self.poll_watches();
         self.drain_part_recovery();
 
@@ -2132,7 +2197,7 @@ impl RecorderApp {
     /// Restart a recorder that is alive but has written nothing for a while.
     fn restart_stalled(&mut self) {
         let now = Instant::now();
-        let mut stalled: Vec<(String, String, bool, u32)> = Vec::new();
+        let mut stalled: Vec<(String, String, bool, u32, f64)> = Vec::new();
         for job in &self.jobs {
             if !job.alive()
                 || job.child.is_none()
@@ -2141,14 +2206,21 @@ impl RecorderApp {
             {
                 continue;
             }
+            let remaining = if job.max_minutes > 0.0 {
+                let elapsed = now_ms().saturating_sub(job.started_ms) as f64 / 60_000.0;
+                (job.max_minutes - elapsed).max(0.0)
+            } else {
+                0.0
+            };
             stalled.push((
                 job.id.clone(),
                 job.target.clone(),
                 job.auto,
                 job.restarts,
+                remaining,
             ));
         }
-        for (id, target, auto, restarts) in stalled {
+        for (id, target, auto, restarts, remaining) in stalled {
             if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                 if let Some(mut child) = job.child.take() {
                     let _ = child.kill();
@@ -2156,8 +2228,9 @@ impl RecorderApp {
                 }
                 job.status = Status::Ended;
                 job.ended_ms = Some(now_ms());
-                job.note = if restarts >= MAX_RESTARTS {
-                    "no new data, restarts used up".into()
+                job.note = if restarts >= MAX_RESTARTS || (remaining > 0.0 && remaining < 0.1)
+                {
+                    "no new data, gave up".into()
                 } else {
                     "no new data, restarted".into()
                 };
@@ -2176,6 +2249,17 @@ impl RecorderApp {
                 );
                 continue;
             }
+            if remaining > 0.0 && remaining < 0.1 {
+                if let Some(watch) = self.watch_mut_for_target(&target) {
+                    watch.auto = false;
+                }
+                self.save_watches();
+                self.event(
+                    EventLevel::Info,
+                    format!("{target}: maximum recording time reached; auto record off."),
+                );
+                continue;
+            }
             self.event(
                 EventLevel::Warn,
                 format!(
@@ -2184,12 +2268,71 @@ impl RecorderApp {
                     restarts + 1
                 ),
             );
-            self.start_watch_recording(&target, auto);
+            self.start_watch_run(&target, auto, (remaining > 0.0).then_some(remaining));
             if let Some(job) = self.jobs.first_mut() {
                 if job.target == target && job.status.active() {
                     job.restarts = restarts + 1;
                 }
             }
+        }
+    }
+
+    /// Delete old files of a model, as set in its settings.
+    fn apply_retention(&mut self, username: &str) {
+        let Some(watch) = self.watch_by_key(username).cloned() else {
+            return;
+        };
+        let keep = watch.keep_files.unwrap_or(0) as usize;
+        let days = watch.keep_days.unwrap_or(0);
+        if keep == 0 && days == 0 {
+            return;
+        }
+        if self.active_job_for(&watch.username).is_some() {
+            return;
+        }
+        let mut files = Vec::new();
+        collect_recordings(&self.watch_folder(&watch), 0, &mut files);
+        let mut groups: HashMap<String, (SystemTime, Vec<(PathBuf, u64)>)> = HashMap::new();
+        for (path, modified, size) in files {
+            let key = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let entry = groups.entry(key).or_insert((modified, Vec::new()));
+            entry.0 = entry.0.max(modified);
+            entry.1.push((path, size));
+        }
+        let mut groups: Vec<_> = groups.into_values().collect();
+        groups.sort_by(|a, b| b.0.cmp(&a.0));
+        let cutoff =
+            (days > 0).then(|| SystemTime::now() - Duration::from_secs(days as u64 * 86_400));
+        let mut removed = 0usize;
+        let mut bytes = 0u64;
+        for (index, (modified, files)) in groups.iter().enumerate() {
+            let too_many = keep > 0 && index >= keep;
+            let too_old = cutoff.is_some_and(|cut| *modified < cut);
+            if !too_many && !too_old {
+                continue;
+            }
+            for (path, size) in files {
+                if fs::remove_file(path).is_ok() {
+                    removed += 1;
+                    bytes = bytes.saturating_add(*size);
+                }
+            }
+        }
+        if removed > 0 {
+            self.event(
+                EventLevel::Info,
+                format!(
+                    "{}: removed {} old {}, {} freed.",
+                    watch.username,
+                    removed,
+                    if removed == 1 { "file" } else { "files" },
+                    human_size(bytes)
+                ),
+            );
+            self.refresh_totals();
         }
     }
 
@@ -2389,6 +2532,8 @@ impl RecorderApp {
                 cooldown_until: None,
                 quality: record.quality.filter(|q| QUALITIES.contains(&q.as_str())),
                 max_minutes: record.max_minutes.filter(|m| *m > 0.0),
+                keep_files: record.keep_files.filter(|n| *n > 0),
+                keep_days: record.keep_days.filter(|n| *n > 0),
                 out: record.out.filter(|out| !out.trim().is_empty()),
             });
         }
@@ -2410,6 +2555,8 @@ impl RecorderApp {
                 auto: watch.auto,
                 quality: watch.quality.clone(),
                 max_minutes: watch.max_minutes,
+                keep_files: watch.keep_files,
+                keep_days: watch.keep_days,
                 out: watch.out.clone(),
             })
             .collect();
@@ -2469,6 +2616,7 @@ impl RecorderApp {
                 id: record.id,
                 target: record.target,
                 quality: record.quality,
+                max_minutes: record.max_minutes,
                 out: PathBuf::from(record.out),
                 pid: record.pid,
                 started_ms: record.started_ms,
@@ -2498,6 +2646,7 @@ impl RecorderApp {
                 id: job.id.clone(),
                 target: job.target.clone(),
                 quality: job.quality.clone(),
+                max_minutes: job.max_minutes,
                 out: job.out.to_string_lossy().into_owned(),
                 pid: job.pid,
                 started_ms: job.started_ms,
@@ -2944,6 +3093,40 @@ fn scan_totals(dir: &Path, depth: usize, totals: &mut ModelTotals) {
                 }
             }
         }
+    }
+}
+
+/// Delete old files of a model: keep the newest N recordings, or files newer
+/// than X days. A recording is its `.mp4`/`.ts`, grouped by file stem.
+fn collect_recordings(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime, u64)>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_recordings(&path, depth + 1, out);
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        if !MEDIA.contains(&ext.to_lowercase().as_str()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        out.push((path, modified, meta.len()));
     }
 }
 
