@@ -1,0 +1,28 @@
+# Build output
+target/
+
+# Private data: recordings, followed models, job logs, settings
+recordings/
+.ui/
+page-dump/
+screenshots/
+
+# Local secrets
+cookie.txt
+cookies.txt
+.env
+.env*
+mouflon_keys.json
+
+# Agent and chat files, not part of the project
+agents.md
+.freebuff/
+.cloud-attachments/
+
+# OS, editor and Python junk
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+Thumbs.db
+*.tmp

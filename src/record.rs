@@ -1,0 +1,390 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use reqwest::Client;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::api::{self, Room};
+use crate::hls::{self, Segment};
+use crate::log;
+use crate::options::Options;
+
+pub const MAX_MARKER: &str = "maximum time reached";
+
+/// Download the live playlist until it ends or the user stops it.
+///
+/// Segments are fetched by a bounded pool (one semaphore, `--connections`
+/// permits), and each byte is appended to the file as soon as its turn comes.
+/// At most one sliding-window of segments sits in memory, never the whole run.
+pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
+    let playlist = room
+        .playlist
+        .clone()
+        .context("no live playlist for this room")?;
+    let client = api::client(opts)?;
+    let safe = sanitize(&room.username);
+    let dir = opts.out.join(&safe);
+    tokio::fs::create_dir_all(&dir).await?;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&stop_flag);
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    let stop_file = std::env::var("STRIPCHAT_STOP_FILE").ok();
+
+    let started = Instant::now();
+    let mut file_started = Instant::now();
+    let mut part_path = new_path(&dir, &safe);
+    let mut file = open(&part_path).await?;
+    let mut finished: Vec<PathBuf> = Vec::new();
+    let mut fmp4 = false;
+    let mut needs_init = true;
+    let semaphore = Arc::new(Semaphore::new(opts.connections));
+
+    let mut next_seq: Option<u64> = None;
+    let mut target = 4.0f64;
+    let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut file_bytes = 0u64;
+    let mut file_segments = 0u64;
+    let mut total_segments = 0u64;
+    let mut last_growth = Instant::now();
+    let mut failures = 0u32;
+    let mut last_logged = 0u64;
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed)
+            || stop_file
+                .as_deref()
+                .is_some_and(|path| Path::new(path).exists())
+        {
+            break;
+        }
+        if let Some(max) = opts.max_minutes {
+            if started.elapsed().as_secs_f64() >= max * 60.0 {
+                log::line(&format!("{MAX_MARKER} ({max:.2} min) - stopping"));
+                break;
+            }
+        }
+        if let Some(limit) = opts.segment_minutes {
+            if file_segments > 0
+                && pending.is_empty()
+                && file_started.elapsed().as_secs_f64() >= limit * 60.0
+            {
+                file.flush().await?;
+                drop(file);
+                finished.push(part_path.clone());
+                part_path = new_path(&dir, &safe);
+                file = open(&part_path).await?;
+                file_started = Instant::now();
+                file_bytes = 0;
+                file_segments = 0;
+                needs_init = true;
+                log::line("starting a new file");
+            }
+        }
+
+        let text = match load_playlist(&client, &playlist).await {
+            Some(text) => {
+                failures = 0;
+                text
+            }
+            None => {
+                failures += 1;
+                if failures >= 6 {
+                    bail!("the playlist stopped answering - the stream ended");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        if text.contains("#EXT-X-MOUFLON-ADVERT") {
+            log::warn("the CDN switched to its advert loop - ending the file");
+            break;
+        }
+        let text = match room.mouflon_key.as_deref() {
+            Some(key) if text.contains(hls::MOUFLON_URI_TAG) => {
+                hls::decode_mouflon(&text, key)
+            }
+            _ => text,
+        };
+
+        let media = hls::parse_media(&text, &playlist);
+        if media.encrypted {
+            bail!("this playlist is encrypted (AES-128); this recorder does not decrypt it");
+        }
+        if needs_init {
+            if let Some(map) = &media.map {
+                match download(&client, map, &format!("{}/", api::API_BASE)).await {
+                    Ok(bytes) => {
+                        file.write_all(&bytes).await?;
+                        file_bytes += bytes.len() as u64;
+                        fmp4 = true;
+                    }
+                    Err(err) => {
+                        log::warn(&format!("cannot read the stream init segment: {err}"));
+                        failures += 1;
+                        if failures >= 6 {
+                            bail!("the init segment stopped answering - the stream ended");
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                }
+            }
+            needs_init = false;
+        }
+        if media.target_duration > 0.0 {
+            target = media.target_duration;
+        }
+        if next_seq.is_none() {
+            next_seq = media.segments.first().map(|segment| segment.seq);
+            if let Some(seq) = next_seq {
+                log::line(&format!("recording from segment {seq}"));
+            }
+        }
+
+        let from = next_seq.unwrap_or(0);
+        let new_segments: Vec<Segment> = media
+            .segments
+            .iter()
+            .filter(|segment| segment.seq >= from && !pending.contains_key(&segment.seq))
+            .cloned()
+            .collect();
+        if !new_segments.is_empty() {
+            last_growth = Instant::now();
+        }
+
+        let mut set = JoinSet::new();
+        for segment in new_segments {
+            let client = client.clone();
+            let permits = Arc::clone(&semaphore);
+            let referer = format!("{}/", api::API_BASE);
+            set.spawn(async move {
+                let _permit = permits.acquire_owned().await;
+                download(&client, &segment, &referer)
+                    .await
+                    .map(|bytes| (segment.seq, bytes))
+            });
+        }
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok(Ok((seq, bytes))) => {
+                    pending.insert(seq, bytes);
+                }
+                Ok(Err(err)) => {
+                    log::warn(&format!("a segment failed: {err}"));
+                }
+                Err(err) => {
+                    log::warn(&format!("a segment task failed: {err}"));
+                }
+            }
+        }
+
+        // If the window moved past the next segment, it will never arrive. Jump
+        // forward instead of holding every later segment in memory forever.
+        if let (Some(next), Some(first)) =
+            (next_seq, media.segments.first().map(|segment| segment.seq))
+        {
+            if first > next && !pending.contains_key(&next) {
+                log::warn(&format!("missed segment {next} - continuing from {first}"));
+                next_seq = Some(first);
+                pending.retain(|seq, _| *seq >= first);
+            }
+        }
+
+        // Append only a contiguous run, so a slow segment cannot reorder the file.
+        while let Some(bytes) = next_seq.and_then(|seq| pending.remove(&seq)) {
+            file.write_all(&bytes).await?;
+            next_seq = next_seq.map(|seq| seq + 1);
+            file_bytes += bytes.len() as u64;
+            file_segments += 1;
+            total_segments += 1;
+        }
+        if total_segments >= last_logged + 10 {
+            log::line(&format!(
+                "{total_segments} segments, {:.1} MB",
+                file_bytes as f64 / 1e6
+            ));
+            last_logged = total_segments;
+        }
+
+        if media.end {
+            break;
+        }
+        if last_growth.elapsed() > Duration::from_secs(120) {
+            log::warn("the playlist stopped growing for two minutes - ending the file");
+            break;
+        }
+        let wait = (target / 2.0).clamp(1.0, 5.0);
+        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+    }
+
+    file.flush().await?;
+    drop(file);
+    finished.push(part_path);
+    finish_files(finished, fmp4, opts)
+}
+
+async fn load_playlist(client: &Client, playlist: &str) -> Option<String> {
+    if playlist.starts_with("http://") || playlist.starts_with("https://") {
+        api::fetch_playlist(client, playlist).await
+    } else {
+        tokio::fs::read_to_string(playlist)
+            .await
+            .ok()
+            .filter(|text| text.contains("#EXTM3U"))
+    }
+}
+
+fn finish_files(paths: Vec<PathBuf>, fmp4: bool, opts: &Options) -> Result<Option<PathBuf>> {
+    let mut last = None;
+    for path in paths {
+        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if size == 0 {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        log::line(&format!(
+            "stopped: {} ({:.1} MB)",
+            path.display(),
+            size as f64 / 1e6
+        ));
+        let fallback = path.with_extension(if fmp4 { "mp4" } else { "ts" });
+        let saved = if opts.mp4 {
+            let target = path.with_extension("mp4");
+            match remux(&path, &target, opts) {
+                Ok(mp4) => {
+                    log::line(&format!("saved {}", mp4.display()));
+                    if fmp4 || opts.delete_ts {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        let _ = std::fs::rename(&path, &fallback);
+                    }
+                    mp4
+                }
+                Err(err) => {
+                    log::warn(&format!(
+                        "remux failed: {err} - the raw recording is intact"
+                    ));
+                    if fallback != path {
+                        let _ = std::fs::remove_file(&fallback);
+                        let _ = std::fs::rename(&path, &fallback);
+                    }
+                    fallback
+                }
+            }
+        } else {
+            if fallback != path {
+                match std::fs::rename(&path, &fallback) {
+                    Ok(()) => fallback,
+                    Err(_) => path.clone(),
+                }
+            } else {
+                path.clone()
+            }
+        };
+        last = Some(saved);
+    }
+    Ok(last)
+}
+
+async fn download(client: &Client, segment: &Segment, referer: &str) -> Result<Vec<u8>> {
+    if segment.url.starts_with("http://") || segment.url.starts_with("https://") {
+        let mut request = client
+            .get(&segment.url)
+            .header("Referer", referer)
+            .header("Accept", "*/*");
+        if let Some((start, length)) = segment.range {
+            let end = start + length.saturating_sub(1);
+            request = request.header("Range", format!("bytes={start}-{end}"));
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("cannot fetch {}", segment.url))?;
+        if !response.status().is_success() {
+            bail!("segment answered HTTP {}", response.status());
+        }
+        Ok(response.bytes().await?.to_vec())
+    } else {
+        let mut bytes = tokio::fs::read(&segment.url)
+            .await
+            .with_context(|| format!("cannot read {}", segment.url))?;
+        if let Some((start, length)) = segment.range {
+            let start = start as usize;
+            let end = (start + length as usize).min(bytes.len());
+            bytes = if start <= bytes.len() {
+                bytes[start..end].to_vec()
+            } else {
+                Vec::new()
+            };
+        }
+        Ok(bytes)
+    }
+}
+
+fn remux(source: &Path, target: &Path, opts: &Options) -> Result<PathBuf> {
+    let status = std::process::Command::new(&opts.ffmpeg)
+        .arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(source)
+        .arg("-c")
+        .arg("copy")
+        .arg("-movflags")
+        .arg("+faststart")
+        .arg(target)
+        .status()
+        .context("could not start ffmpeg")?;
+    if !status.success() {
+        bail!("ffmpeg exited with {status}");
+    }
+    Ok(target.to_path_buf())
+}
+
+async fn open(path: &Path) -> Result<tokio::fs::File> {
+    Ok(tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?)
+}
+
+fn new_path(dir: &Path, safe: &str) -> PathBuf {
+    let stamp = chrono::Local::now()
+        .format("%Y%m%d_%H%M%S_%3f")
+        .to_string();
+    dir.join(format!("{safe}_{stamp}.part"))
+}
+
+fn sanitize(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "stream".into()
+    } else {
+        cleaned
+    }
+}

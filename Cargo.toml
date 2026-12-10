@@ -1,0 +1,20 @@
+[package]
+name = "stripchat-recorder"
+version = "3.0.0"
+edition = "2021"
+description = "Stripchat live recorder with a concurrent HLS segment downloader and a Rust desktop UI"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+eframe = "0.38"
+open = "5"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "charset", "http2"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
+url = "2"

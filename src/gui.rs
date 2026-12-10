@@ -1,0 +1,3172 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{self, ModelInfo};
+use crate::options::Options;
+use crate::record::MAX_MARKER;
+
+const ACCENT: Color32 = Color32::from_rgb(225, 29, 72);
+
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    ink: Color32,
+    muted: Color32,
+    log: Color32,
+    ok: Color32,
+    warn: Color32,
+    danger: Color32,
+    panel: Color32,
+    window: Color32,
+    field: Color32,
+    faint: Color32,
+    inactive: Color32,
+    hovered: Color32,
+    border: Color32,
+}
+
+impl Palette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark,
+                ink: Color32::from_rgb(232, 234, 238),
+                muted: Color32::from_rgb(154, 161, 173),
+                log: Color32::from_rgb(200, 205, 214),
+                ok: Color32::from_rgb(52, 211, 153),
+                warn: Color32::from_rgb(251, 191, 36),
+                danger: Color32::from_rgb(248, 113, 113),
+                panel: Color32::from_rgb(24, 25, 29),
+                window: Color32::from_rgb(31, 33, 38),
+                field: Color32::from_rgb(18, 19, 22),
+                faint: Color32::from_rgb(35, 37, 43),
+                inactive: Color32::from_rgb(45, 48, 55),
+                hovered: Color32::from_rgb(58, 62, 70),
+                border: Color32::from_rgb(48, 51, 58),
+            }
+        } else {
+            Self {
+                dark,
+                ink: Color32::from_rgb(22, 24, 29),
+                muted: Color32::from_rgb(107, 114, 128),
+                log: Color32::from_rgb(55, 60, 70),
+                ok: Color32::from_rgb(5, 150, 105),
+                warn: Color32::from_rgb(180, 83, 9),
+                danger: Color32::from_rgb(185, 28, 28),
+                panel: Color32::from_rgb(243, 245, 248),
+                window: Color32::WHITE,
+                field: Color32::WHITE,
+                faint: Color32::from_rgb(238, 240, 244),
+                inactive: Color32::from_rgb(235, 238, 243),
+                hovered: Color32::from_rgb(226, 230, 236),
+                border: Color32::from_rgb(214, 218, 224),
+            }
+        }
+    }
+}
+const QUALITIES: [&str; 7] = [
+    "best", "1080p", "720p", "480p", "360p", "worst", "source",
+];
+const MEDIA: [&str; 6] = ["mp4", "m4v", "ts", "mkv", "mov", "flv"];
+const MAX_JOBS: usize = 8;
+const KEEP_JOBS: usize = 24;
+const MAX_EVENTS: usize = 300;
+const RETRY_COOLDOWN: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Starting,
+    Recording,
+    /// Kept for a job started with `--wait` by an older window.
+    Waiting,
+    Stopping,
+    Stopped,
+    Finished,
+    Offline,
+    Advert,
+    Error,
+    Ended,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Status::Starting => "starting",
+            Status::Recording => "recording",
+            Status::Waiting => "waiting",
+            Status::Stopping => "stopping",
+            Status::Stopped => "stopped",
+            Status::Finished => "finished",
+            Status::Offline => "offline",
+            Status::Advert => "advert",
+            Status::Error => "error",
+            Status::Ended => "ended",
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        match name {
+            "starting" => Status::Starting,
+            "recording" => Status::Recording,
+            "waiting" => Status::Waiting,
+            "stopping" => Status::Stopping,
+            "stopped" => Status::Stopped,
+            "finished" => Status::Finished,
+            "offline" => Status::Offline,
+            "advert" => Status::Advert,
+            "error" => Status::Error,
+            _ => Status::Ended,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Status::Starting => "starting",
+            Status::Recording => "recording",
+            Status::Waiting => "waiting",
+            Status::Stopping => "stopping",
+            Status::Stopped => "stopped",
+            Status::Finished => "done",
+            Status::Offline => "offline",
+            Status::Advert => "advert only",
+            Status::Error => "error",
+            Status::Ended => "ended",
+        }
+    }
+
+    fn color(self, pal: Palette) -> Color32 {
+        match self {
+            Status::Starting | Status::Recording => ACCENT,
+            Status::Waiting | Status::Stopping | Status::Advert => pal.warn,
+            Status::Finished => pal.ok,
+            Status::Error => pal.danger,
+            Status::Offline | Status::Stopped | Status::Ended => pal.muted,
+        }
+    }
+
+    fn active(self) -> bool {
+        matches!(
+            self,
+            Status::Starting | Status::Recording | Status::Waiting | Status::Stopping
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl EventLevel {
+    fn color(self, pal: Palette) -> Color32 {
+        match self {
+            EventLevel::Info => pal.log,
+            EventLevel::Warn => pal.warn,
+            EventLevel::Error => pal.danger,
+        }
+    }
+}
+
+struct EventLine {
+    at: String,
+    level: EventLevel,
+    text: String,
+}
+
+struct Job {
+    id: String,
+    target: String,
+    quality: String,
+    out: PathBuf,
+    pid: u32,
+    started_ms: u64,
+    ended_ms: Option<u64>,
+    status: Status,
+    note: String,
+    auto: bool,
+    log_path: PathBuf,
+    stop_path: PathBuf,
+    child: Option<Child>,
+    tail: Vec<String>,
+    tail_len: u64,
+    stopping_at: Option<Instant>,
+}
+
+impl Job {
+    fn alive(&self) -> bool {
+        self.child.is_some() || pid_alive(self.pid)
+    }
+
+    fn elapsed(&self) -> String {
+        let end = self.ended_ms.unwrap_or_else(now_ms);
+        fmt_duration_ms(end.saturating_sub(self.started_ms))
+    }
+
+    fn apply_exit(&mut self, code: i32, now: u64) {
+        let was_stopping = self.status == Status::Stopping;
+        self.ended_ms = Some(now);
+        self.child = None;
+        self.stopping_at = None;
+        if was_stopping {
+            self.status = Status::Stopped;
+            self.note.clear();
+            return;
+        }
+        match code {
+            0 => {
+                self.status = Status::Finished;
+                self.note = "saved the recording".into();
+            }
+            3 => {
+                self.status = Status::Offline;
+                self.note = "the model is offline".into();
+            }
+            4 => {
+                self.status = Status::Advert;
+                self.note = "the CDN served only an advert/preview".into();
+            }
+            _ => {
+                self.status = Status::Error;
+                self.note = self
+                    .tail
+                    .iter()
+                    .rev()
+                    .find(|line| line.to_lowercase().contains("error"))
+                    .map(|line| line.trim().to_string())
+                    .unwrap_or_else(|| format!("the recorder exited with code {code}"));
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct JobRecord {
+    id: String,
+    target: String,
+    quality: String,
+    out: String,
+    pid: u32,
+    started_ms: u64,
+    ended_ms: Option<u64>,
+    status: String,
+    note: String,
+    #[serde(default)]
+    auto: bool,
+}
+
+#[derive(Clone)]
+struct SettingsDraft {
+    out: String,
+    quality: String,
+    poll: u64,
+    max_minutes: f64,
+    segment: f64,
+    mp4: bool,
+    keep_ts: bool,
+    stop_offline: bool,
+}
+
+#[derive(Clone)]
+struct WatchDraft {
+    quality: Option<String>,
+    max_enabled: bool,
+    max_value: f64,
+    custom_out: bool,
+    folder: String,
+}
+
+impl WatchDraft {
+    fn new(watch: &Watch, global_max: f64) -> Self {
+        Self {
+            quality: watch.quality.clone(),
+            max_enabled: watch.max_minutes.is_some(),
+            max_value: watch
+                .max_minutes
+                .or((global_max > 0.0).then_some(global_max))
+                .unwrap_or(60.0),
+            custom_out: watch.out.is_some(),
+            folder: watch.out.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Prefs {
+    quality: Option<String>,
+    out: Option<String>,
+    mp4: Option<bool>,
+    #[serde(rename = "deleteTs", alias = "delete_ts")]
+    delete_ts: Option<bool>,
+    #[serde(rename = "keepTs", alias = "keep_ts")]
+    keep_ts: Option<bool>,
+    poll: Option<u64>,
+    segment: Option<f64>,
+    #[serde(rename = "maxMinutes", alias = "max_minutes")]
+    max_minutes: Option<f64>,
+    monitoring: Option<bool>,
+    #[serde(rename = "stopOffline", alias = "stop_offline")]
+    stop_offline: Option<bool>,
+    dark: Option<bool>,
+    #[serde(rename = "activityOpen", alias = "activity_open")]
+    activity_open: Option<bool>,
+}
+
+#[derive(Clone)]
+struct Watch {
+    username: String,
+    model_id: Option<u64>,
+    auto: bool,
+    live: bool,
+    status: String,
+    note: String,
+    cooldown_until: Option<Instant>,
+    quality: Option<String>,
+    max_minutes: Option<f64>,
+    out: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WatchRecord {
+    username: String,
+    #[serde(default)]
+    model_id: Option<u64>,
+    #[serde(default = "default_true")]
+    auto: bool,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    max_minutes: Option<f64>,
+    #[serde(default)]
+    out: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct HistoryEvent {
+    at_ms: u64,
+    model: String,
+    live: bool,
+}
+
+#[derive(Default, Clone)]
+struct ModelTotals {
+    bytes: u64,
+    files: u64,
+    seconds: u64,
+    last_ms: u64,
+    last_file: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct PollResult {
+    resolved: Vec<(String, u64)>,
+    statuses: Vec<ModelInfo>,
+    errors: Vec<(String, String)>,
+}
+
+pub fn run() -> i32 {
+    let root = app_root();
+    let state = root.join(".ui");
+    if let Err(err) = fs::create_dir_all(&state) {
+        eprintln!("error: cannot create {}: {err}", state.display());
+        return 1;
+    }
+    let lock = state.join("gui.lock");
+    if let Some(pid) = other_instance(&lock) {
+        eprintln!("Another window is already running (pid {pid}). Use that one.");
+        return 1;
+    }
+    let _ = fs::write(&lock, format!("{{\"pid\":{}}}", std::process::id()));
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1220.0, 760.0])
+            .with_min_inner_size([1000.0, 600.0])
+            .with_clamp_size_to_monitor_size(true)
+            .with_title("Stripchat Recorder"),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Stripchat Recorder",
+        options,
+        Box::new(move |cc| Ok(Box::new(RecorderApp::new(cc, root)))),
+    );
+    let _ = fs::remove_file(&lock);
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("window error: {err}");
+            1
+        }
+    }
+}
+
+struct RecorderApp {
+    root: PathBuf,
+    state: PathBuf,
+    jobs_file: PathBuf,
+    prefs_file: PathBuf,
+    watch_file: PathBuf,
+    history_file: PathBuf,
+    jobs: Vec<Job>,
+    dark: bool,
+    confirm_remove: Option<String>,
+    activity_open: bool,
+    window_fitted: bool,
+    watches: Vec<Watch>,
+    selected_watch: Option<String>,
+    settings_open: bool,
+    settings_draft: Option<SettingsDraft>,
+    watch_settings: Option<String>,
+    watch_draft: Option<WatchDraft>,
+    part_rx: Option<Receiver<String>>,
+    parts_again: bool,
+    parts_at: Option<Instant>,
+    closing_at: Option<Instant>,
+    watch_totals: HashMap<String, ModelTotals>,
+    history: Vec<HistoryEvent>,
+    new_model: String,
+    monitoring: bool,
+    stop_offline: bool,
+    next_poll: Option<Instant>,
+    poll_rx: Option<Receiver<Result<PollResult, String>>>,
+    events: Vec<EventLine>,
+    quality: String,
+    out: String,
+    mp4: bool,
+    keep_ts: bool,
+    poll: u64,
+    segment: f64,
+    max_minutes: f64,
+    ffmpeg_ready: bool,
+    error: String,
+    totals_at: Option<Instant>,
+}
+
+impl RecorderApp {
+    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+        let state = root.join(".ui");
+        let mut app = Self {
+            jobs_file: state.join("jobs.json"),
+            prefs_file: state.join("gui.json"),
+            watch_file: state.join("models.json"),
+            history_file: state.join("history.json"),
+            root,
+            state,
+            jobs: Vec::new(),
+            dark: false,
+            confirm_remove: None,
+            activity_open: true,
+            window_fitted: false,
+            watches: Vec::new(),
+            selected_watch: None,
+            settings_open: false,
+            settings_draft: None,
+            watch_settings: None,
+            watch_draft: None,
+            part_rx: None,
+            parts_again: false,
+            parts_at: None,
+            closing_at: None,
+            watch_totals: HashMap::new(),
+            history: Vec::new(),
+            new_model: String::new(),
+            monitoring: false,
+            stop_offline: true,
+            next_poll: None,
+            poll_rx: None,
+            events: Vec::new(),
+            quality: "best".into(),
+            out: "recordings".into(),
+            mp4: true,
+            keep_ts: true,
+            poll: 60,
+            segment: 0.0,
+            max_minutes: 0.0,
+            ffmpeg_ready: false,
+            error: String::new(),
+            totals_at: None,
+        };
+        app.load_prefs();
+        app.load_watches();
+        app.load_history();
+        app.load_jobs();
+        style(&cc.egui_ctx, Palette::new(app.dark));
+        app.ffmpeg_ready = ffmpeg_available();
+        if app.watches.is_empty() {
+            app.monitoring = false;
+        }
+        app.event(EventLevel::Info, "Ready.");
+        app
+    }
+
+    fn palette(&self) -> Palette {
+        Palette::new(self.dark)
+    }
+
+    /// Starting point for the Settings page: the saved values, not the edits.
+    fn fresh_settings(&self) -> SettingsDraft {
+        SettingsDraft {
+            out: self.out.clone(),
+            quality: self.quality.clone(),
+            poll: self.poll,
+            max_minutes: self.max_minutes,
+            segment: self.segment,
+            mp4: self.mp4,
+            keep_ts: self.keep_ts,
+            stop_offline: self.stop_offline,
+        }
+    }
+
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        if self.window_fitted {
+            return;
+        }
+        let (monitor, inner) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.monitor_size,
+                viewport.inner_rect.map(|rect| rect.size()),
+            )
+        });
+        let (Some(monitor), Some(inner)) = (monitor, inner) else {
+            return;
+        };
+        if monitor.x < 2.0 || monitor.y < 2.0 || inner.x < 200.0 || inner.y < 200.0 {
+            return;
+        }
+        self.window_fitted = true;
+        let max_width = (monitor.x - 80.0).max(1000.0);
+        let max_height = (monitor.y - 100.0).max(600.0);
+        if inner.x > max_width || inner.y > max_height {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                inner.x.min(max_width),
+                inner.y.min(max_height),
+            )));
+        }
+    }
+
+    fn set_dark(&mut self, dark: bool, ctx: &egui::Context) {
+        if self.dark == dark {
+            return;
+        }
+        self.dark = dark;
+        style(ctx, Palette::new(dark));
+        self.save_prefs();
+        self.event(
+            EventLevel::Info,
+            if dark { "Dark theme on." } else { "Light theme on." },
+        );
+    }
+
+    /// Give the recorders a moment to finish their file before the window goes.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        let running = self.jobs.iter().filter(|job| job.alive()).count();
+        if self.closing_at.is_none() {
+            if !ctx.input(|input| input.viewport().close_requested()) {
+                return;
+            }
+            if running == 0 {
+                return;
+            }
+            self.closing_at = Some(Instant::now());
+            for job in self.jobs.iter().filter(|job| job.alive()) {
+                let _ = fs::write(&job.stop_path, "stop");
+            }
+            self.event(
+                EventLevel::Info,
+                "Closing: finishing the active recordings.",
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        let Some(at) = self.closing_at else {
+            return;
+        };
+        if running == 0 || at.elapsed() > Duration::from_secs(20) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn event(&mut self, level: EventLevel, text: impl Into<String>) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.remove(0);
+        }
+        self.events.push(EventLine {
+            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            level,
+            text: text.into(),
+        });
+    }
+
+    fn out_path(&self) -> PathBuf {
+        let raw = self.out.trim();
+        let path = PathBuf::from(if raw.is_empty() { "recordings" } else { raw });
+        if path.is_absolute() {
+            path
+        } else {
+            self.root.join(path)
+        }
+    }
+
+    fn watch_base(&self, watch: &Watch) -> PathBuf {
+        match watch.out.as_deref().map(str::trim).filter(|out| !out.is_empty()) {
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                if path.is_absolute() {
+                    path
+                } else {
+                    self.root.join(path)
+                }
+            }
+            None => self.out_path(),
+        }
+    }
+
+    fn watch_folder(&self, watch: &Watch) -> PathBuf {
+        self.watch_base(watch).join(safe_name(&watch.username))
+    }
+
+    fn watch_quality(&self, watch: &Watch) -> String {
+        watch
+            .quality
+            .clone()
+            .filter(|quality| QUALITIES.contains(&quality.as_str()))
+            .unwrap_or_else(|| self.quality.clone())
+    }
+
+    fn watch_max_minutes(&self, watch: &Watch) -> f64 {
+        watch.max_minutes.unwrap_or(self.max_minutes)
+    }
+
+    fn toggle_monitoring(&mut self) {
+        if !self.monitoring && self.watches.is_empty() {
+            self.error = "Add a model first, then start monitoring.".into();
+            self.event(EventLevel::Warn, self.error.clone());
+            return;
+        }
+        self.monitoring = !self.monitoring;
+        if self.monitoring {
+            self.next_poll = None;
+            self.event(EventLevel::Info, "Monitoring started.");
+        } else {
+            self.event(EventLevel::Info, "Monitoring stopped.");
+        }
+        self.save_prefs();
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        let pal = self.palette();
+        let compact = ui.available_width() < 1120.0;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Stripchat Recorder")
+                    .size(23.0)
+                    .strong()
+                    .color(pal.ink),
+            );
+            if !compact {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("follow models and record them when they go live")
+                        .color(pal.muted),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button_width = if compact { 140.0 } else { 160.0 };
+                let button = if self.monitoring {
+                    egui::Button::new("Stop monitoring")
+                } else {
+                    egui::Button::new(
+                        RichText::new("Start monitoring").color(Color32::WHITE),
+                    )
+                    .fill(ACCENT)
+                };
+                let response = ui.add_sized([button_width, 30.0], button);
+                let response = response.on_hover_text(if self.watches.is_empty() {
+                    "Add a model first. The app checks the list every few seconds."
+                } else {
+                    "Check followed models and start auto recordings."
+                });
+                if response.clicked() {
+                    self.toggle_monitoring();
+                }
+                let (text, color) = if self.monitoring {
+                    ("Monitoring on", pal.ok)
+                } else {
+                    ("Monitoring off", pal.muted)
+                };
+                if compact {
+                    ui.label(RichText::new("●").small().color(color))
+                        .on_hover_text(text);
+                } else {
+                    ui.label(RichText::new(format!("● {text}")).small().color(color));
+                }
+                ui.separator();
+                let mut dark = self.dark;
+                if ui
+                    .checkbox(&mut dark, "Dark mode")
+                    .on_hover_text("Switch between light and dark. The app remembers the choice.")
+                    .changed()
+                {
+                    self.set_dark(dark, ui.ctx());
+                }
+                ui.separator();
+                if ui
+                    .button(RichText::new("⚙").size(17.0))
+                    .on_hover_text("Open settings")
+                    .clicked()
+                {
+                    self.settings_open = true;
+                    self.settings_draft = None;
+                    self.watch_settings = None;
+                    self.watch_draft = None;
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    fn global_settings(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette();
+        let mut close = false;
+        let mut apply = false;
+        let mut browse = false;
+        let mut open_folder_clicked = false;
+        let draft = self
+            .settings_draft
+            .clone()
+            .unwrap_or_else(|| self.fresh_settings());
+        let mut out = draft.out;
+        let mut quality = draft.quality;
+        let mut poll = draft.poll;
+        let mut max_minutes = draft.max_minutes;
+        let mut segment = draft.segment;
+        let mut mp4 = draft.mp4;
+        let mut keep_ts = draft.keep_ts;
+        let mut stop_offline = draft.stop_offline;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("< Back")
+                .on_hover_text("Return to the model list.")
+                .clicked()
+            {
+                close = true;
+            }
+            ui.label(
+                RichText::new("SETTINGS")
+                    .size(18.0)
+                    .strong()
+                    .color(pal.ink),
+            );
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("global_settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("GLOBAL SETTINGS")
+                        .small()
+                        .strong()
+                        .color(pal.muted),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("global_settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Save to");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut out)
+                                    .desired_width(300.0)
+                                    .hint_text("recordings"),
+                            );
+                            if ui.button("Browse").clicked() {
+                                browse = true;
+                            }
+                            if ui.button("Open").clicked() {
+                                open_folder_clicked = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Quality");
+                        egui::ComboBox::from_id_salt("global_quality")
+                            .selected_text(quality.as_str())
+                            .show_ui(ui, |ui| {
+                                for option in QUALITIES {
+                                    ui.selectable_value(
+                                        &mut quality,
+                                        option.to_string(),
+                                        option,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Check every");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut poll).range(15..=900),
+                            );
+                            ui.label("s");
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("RECORDING")
+                        .small()
+                        .strong()
+                        .color(pal.muted),
+                );
+                egui::Grid::new("recording_settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Max recording");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut max_minutes)
+                                    .range(0.0..=100000.0)
+                                    .suffix(" min"),
+                            );
+                            ui.label("0 = no limit").on_hover_text(
+                                "Stop the recording after this time and turn auto record off.",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Split every");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut segment)
+                                    .range(0.0..=1440.0)
+                                    .suffix(" min"),
+                            );
+                            ui.label("0 = one file")
+                                .on_hover_text(
+                                    "Start a new file after this time, so you can delete a bad part.",
+                                );
+                        });
+                        ui.end_row();
+                    });
+                ui.label(
+                    RichText::new("Applies to new recordings.")
+                        .small()
+                        .color(pal.muted),
+                );
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("OPTIONS")
+                        .small()
+                        .strong()
+                        .color(pal.muted),
+                );
+                ui.checkbox(&mut mp4, "Remux to MP4")
+                    .on_hover_text("Convert the recording to MP4 when a file finishes.");
+                ui.checkbox(&mut keep_ts, "Keep .ts files")
+                    .on_hover_text("Keep the TS segments next to the MP4.");
+                ui.checkbox(&mut stop_offline, "Stop when offline")
+                    .on_hover_text("Stop a recording when its model goes offline.");
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Per-model settings override quality, duration and folder.",
+                    )
+                    .small()
+                    .color(pal.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    ui.label(
+                        RichText::new("Changes apply when you click Apply.")
+                            .small()
+                            .color(pal.muted),
+                    );
+                });
+            });
+
+        if browse {
+            let mut dialog = rfd::FileDialog::new();
+            let current = PathBuf::from(&out);
+            if current.is_dir() {
+                dialog = dialog.set_directory(&current);
+            }
+            if let Some(folder) = dialog.pick_folder() {
+                out = folder.to_string_lossy().into_owned();
+            }
+        }
+        if open_folder_clicked {
+            let path = PathBuf::from(&out);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                self.root.join(path)
+            };
+            open_folder(&path);
+        }
+        if apply {
+            let out_changed = out != self.out;
+            self.out = out.clone();
+            self.quality = quality.clone();
+            self.poll = poll.clamp(15, 900);
+            self.max_minutes = max_minutes.max(0.0);
+            self.segment = segment.max(0.0);
+            self.mp4 = mp4;
+            self.keep_ts = keep_ts;
+            self.stop_offline = stop_offline;
+            poll = self.poll;
+            max_minutes = self.max_minutes;
+            segment = self.segment;
+            if out_changed {
+                self.refresh_totals();
+            }
+            self.save_prefs();
+            self.event(EventLevel::Info, "Settings saved.");
+        }
+        if close {
+            self.settings_open = false;
+            self.settings_draft = None;
+        } else {
+            self.settings_draft = Some(SettingsDraft {
+                out,
+                quality,
+                poll,
+                max_minutes,
+                segment,
+                mp4,
+                keep_ts,
+                stop_offline,
+            });
+        }
+    }
+
+    fn models_view(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette();
+        let muted = pal.muted;
+        let danger = pal.danger;
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.confirm_remove = None;
+        }
+        if let (Some(selected), Some(confirm)) = (&self.selected_watch, &self.confirm_remove) {
+            if !selected.eq_ignore_ascii_case(confirm) {
+                self.confirm_remove = None;
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.new_model)
+                    .desired_width(420.0)
+                    .hint_text("add model name or profile url"),
+            );
+            let enter = response.has_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui
+                .button("Add")
+                .on_hover_text("Add this model to the list.")
+                .clicked()
+                || enter
+            {
+                self.add_watch();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} followed", self.watches.len()))
+                        .small()
+                        .color(muted),
+                );
+            });
+        });
+        ui.add_space(8.0);
+
+        if self.watches.is_empty() {
+            ui.group(|ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Add a model name or profile URL. The app checks the model \
+                         while monitoring is on and records it when it goes live.",
+                    )
+                    .color(muted),
+                );
+                ui.add_space(8.0);
+            });
+        } else {
+            let mut clicked = None;
+            let rows_height = (self.watches.len() as f32 * 30.0 + 38.0).clamp(90.0, 360.0);
+            egui::ScrollArea::vertical()
+                .id_salt("watch_rows")
+                .max_height(rows_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("watch_table")
+                        .num_columns(6)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            for header in
+                                ["MODEL", "STATUS", "AUTO", "TIME", "TOTAL", "FILE"]
+                            {
+                                ui.label(
+                                    RichText::new(header).small().strong().color(muted),
+                                );
+                            }
+                            ui.end_row();
+
+                            for index in 0..self.watches.len() {
+                                let watch = self.watches[index].clone();
+                                let active = self
+                                    .active_job_for(&watch.username)
+                                    .map(|job| {
+                                        (
+                                            job.id.clone(),
+                                            job.elapsed(),
+                                            job.status.label().to_string(),
+                                            job.status.color(pal),
+                                        )
+                                    });
+                                let total = self
+                                    .watch_totals
+                                    .get(&watch.username)
+                                    .map(|totals| totals.bytes)
+                                    .unwrap_or(0);
+                                let file = self.last_file_for(&watch.username);
+                                let (status_text, status_color) =
+                                    if let Some((_, _, label, color)) = &active {
+                                        (label.to_uppercase(), *color)
+                                    } else if watch.live {
+                                        ("live".to_string(), pal.ok)
+                                    } else if !watch.note.is_empty() {
+                                        ("error".to_string(), pal.danger)
+                                    } else {
+                                        match watch.status.as_str() {
+                                            "private" => {
+                                                ("private".to_string(), pal.warn)
+                                            }
+                                            "unknown" => {
+                                                ("unknown".to_string(), muted)
+                                            }
+                                            _ => ("offline".to_string(), muted),
+                                        }
+                                    };
+                                let selected = self
+                                    .selected_watch
+                                    .as_deref()
+                                    .is_some_and(|name| {
+                                        name.eq_ignore_ascii_case(&watch.username)
+                                    });
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(&watch.username).strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked = Some(watch.username.clone());
+                                }
+                                ui.label(
+                                    RichText::new(status_text)
+                                        .small()
+                                        .color(status_color),
+                                );
+                                ui.label(if watch.auto { "on" } else { "off" });
+                                ui.label(
+                                    active
+                                        .as_ref()
+                                        .map(|(_, elapsed, _, _)| elapsed.as_str())
+                                        .unwrap_or("-"),
+                                );
+                                ui.add(
+                                    egui::Label::new(if total > 0 {
+                                        RichText::new(human_size(total)).small().color(muted)
+                                    } else {
+                                        RichText::new("-").small().color(muted)
+                                    }),
+                                )
+                                .on_hover_text("Total size of saved files for this model.");
+                                let name =
+                                    file.unwrap_or_else(|| "-".to_string());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name).small().color(muted),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(name) = clicked {
+                self.selected_watch = Some(name);
+                self.confirm_remove = None;
+            }
+
+            ui.add_space(8.0);
+            let selected = self
+                .selected_watch
+                .clone()
+                .and_then(|name| self.watch_by_key(&name).cloned());
+            let active_id = selected
+                .as_ref()
+                .and_then(|watch| self.active_job_for(&watch.username))
+                .map(|job| job.id.clone());
+            let armed = selected.as_ref().is_some_and(|watch| {
+                self.confirm_remove
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&watch.username))
+            });
+            ui.horizontal(|ui| {
+                let can_record = selected.is_some() && active_id.is_none();
+                if ui
+                    .add_enabled(can_record, egui::Button::new("Record now"))
+                    .on_hover_text("Start recording this model now.")
+                    .clicked()
+                {
+                    if let Some(watch) = &selected {
+                        let username = watch.username.clone();
+                        self.record_watch_now(&username);
+                    }
+                }
+                if ui
+                    .add_enabled(active_id.is_some(), egui::Button::new("Stop"))
+                    .on_hover_text("Stop the recording and turn auto record off.")
+                    .clicked()
+                {
+                    if let Some(watch) = &selected {
+                        let username = watch.username.clone();
+                        self.stop_watch(&username);
+                    }
+                }
+                if let Some(watch) = &selected {
+                    let label = if watch.auto {
+                        "Auto record: on"
+                    } else {
+                        "Auto record: off"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text("Record this model each time it goes live.")
+                        .clicked()
+                    {
+                        let username = watch.username.clone();
+                        self.toggle_watch_auto(&username);
+                    }
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Auto record"));
+                }
+                if ui
+                    .add_enabled(selected.is_some(), egui::Button::new("Settings"))
+                    .on_hover_text("Quality, duration and folder for this model.")
+                    .clicked()
+                {
+                    if let Some(watch) = &selected {
+                        self.watch_settings = Some(watch.username.clone());
+                        self.watch_draft = Some(WatchDraft::new(watch, self.max_minutes));
+                    }
+                }
+                if ui
+                    .add_enabled(selected.is_some(), egui::Button::new("Open folder"))
+                    .on_hover_text("Open the folder with this model's recordings.")
+                    .clicked()
+                {
+                    if let Some(watch) = &selected {
+                        open_folder(&self.watch_folder(watch));
+                    }
+                }
+                let remove_label = if armed { "Confirm remove" } else { "Remove" };
+                if ui
+                    .add_enabled(selected.is_some(), egui::Button::new(remove_label))
+                    .on_hover_text("Remove the model from the list. Running recordings stop too.")
+                    .clicked()
+                {
+                    if let Some(watch) = &selected {
+                        let username = watch.username.clone();
+                        if armed {
+                            self.remove_watch(&username);
+                            self.confirm_remove = None;
+                        } else {
+                            self.confirm_remove = Some(username);
+                        }
+                    }
+                }
+                if armed {
+                    ui.label(
+                        RichText::new("Click again to remove")
+                            .small()
+                            .color(danger),
+                    );
+                }
+            });
+            if let Some(watch) = &selected {
+                if !watch.note.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{}: {}", watch.username, watch.note))
+                            .small()
+                            .color(pal.warn),
+                    );
+                }
+            }
+        }
+    }
+
+    fn watch_settings_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(username) = self.watch_settings.clone() else {
+            return;
+        };
+        let Some(watch) = self.watch_by_key(&username).cloned() else {
+            self.watch_settings = None;
+            self.watch_draft = None;
+            return;
+        };
+        let mut draft = self
+            .watch_draft
+            .clone()
+            .unwrap_or_else(|| WatchDraft::new(&watch, self.max_minutes));
+        let pal = self.palette();
+        let mut back = false;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("< Back")
+                .on_hover_text("Return to the model list.")
+                .clicked()
+            {
+                back = true;
+            }
+            ui.label(
+                RichText::new(format!("SETTINGS · {}", watch.username))
+                    .size(18.0)
+                    .strong()
+                    .color(pal.ink),
+            );
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("model_settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.model_settings(ui, &watch, &mut draft);
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    back = true;
+                }
+            });
+        if back {
+            self.watch_settings = None;
+            self.watch_draft = None;
+        } else {
+            self.watch_draft = Some(draft);
+        }
+    }
+
+    fn model_settings(&mut self, ui: &mut egui::Ui, watch: &Watch, draft: &mut WatchDraft) {
+        let pal = self.palette();
+        let global_quality = self.quality.clone();
+        let global_max = self.max_minutes;
+        let global_out = self.out.clone();
+        let mut apply = false;
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(
+            RichText::new("MODEL SETTINGS")
+                .small()
+                .strong()
+                .color(pal.muted),
+        );
+        egui::Grid::new("model_settings")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Quality");
+                egui::ComboBox::from_id_salt("watch_quality")
+                    .selected_text(draft.quality.as_deref().unwrap_or("Use global"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut draft.quality,
+                            None,
+                            format!("Use global ({global_quality})"),
+                        );
+                        for option in QUALITIES {
+                            ui.selectable_value(
+                                &mut draft.quality,
+                                Some(option.to_string()),
+                                option,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Max duration").on_hover_text(
+                    "Stop this model's recording after this time and turn auto record off.",
+                );
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut draft.max_enabled, "Custom");
+                    if draft.max_enabled {
+                        ui.add(
+                            egui::DragValue::new(&mut draft.max_value)
+                                .range(1.0..=100000.0)
+                                .suffix(" min"),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(if global_max > 0.0 {
+                                format!("global: {} min", fmt_minutes(global_max))
+                            } else {
+                                "global: no limit".to_string()
+                            })
+                            .small()
+                            .color(pal.muted),
+                        );
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Save folder");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut draft.custom_out, "Custom");
+                    if draft.custom_out {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.folder)
+                                .desired_width(300.0)
+                                .hint_text("folder for this model"),
+                        );
+                        if ui.button("Browse").clicked() {
+                            let mut dialog = rfd::FileDialog::new();
+                            let current = PathBuf::from(&draft.folder);
+                            if current.is_dir() {
+                                dialog = dialog.set_directory(&current);
+                            }
+                            if let Some(picked) = dialog.pick_folder() {
+                                draft.folder = picked.to_string_lossy().into_owned();
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new(&global_out).small().color(pal.muted));
+                    }
+                });
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .button("Apply")
+                .on_hover_text("Save these settings for this model.")
+                .clicked()
+            {
+                apply = true;
+            }
+            if ui
+                .button("Reset")
+                .on_hover_text("Use the global quality, duration and folder.")
+                .clicked()
+            {
+                draft.quality = None;
+                draft.max_enabled = false;
+                draft.custom_out = false;
+                draft.folder.clear();
+                apply = true;
+            }
+            ui.label(
+                RichText::new("Changes apply when you click Apply.")
+                    .small()
+                    .color(pal.muted),
+            );
+        });
+
+        let new_max = draft.max_enabled.then_some(draft.max_value);
+        let new_out = (draft.custom_out && !draft.folder.trim().is_empty())
+            .then(|| draft.folder.trim().to_string());
+        if apply
+            && (draft.quality != watch.quality
+                || new_max != watch.max_minutes
+                || new_out != watch.out)
+        {
+            if let Some(watched) = self.watch_mut(&watch.username) {
+                watched.quality = draft.quality.clone();
+                watched.max_minutes = new_max;
+                watched.out = new_out;
+            }
+            self.next_poll = None;
+            self.save_watches();
+            self.event(
+                EventLevel::Info,
+                format!("{}: model settings saved.", watch.username),
+            );
+        }
+
+        let totals = self
+            .watch_totals
+            .get(&watch.username)
+            .cloned()
+            .unwrap_or_default();
+        ui.add_space(6.0);
+        let files_word = if totals.files == 1 { "file" } else { "files" };
+        ui.label(
+            RichText::new(format!(
+                "Saved: {} · {} {} · recorded {}",
+                human_size(totals.bytes),
+                totals.files,
+                files_word,
+                human_time(totals.seconds)
+            ))
+            .small()
+            .color(pal.muted),
+        );
+        if totals.last_ms > 0 {
+            ui.label(
+                RichText::new(format!("Last recording: {}", fmt_time(totals.last_ms)))
+                    .small()
+                    .color(pal.muted),
+            );
+        }
+
+        let history: Vec<&HistoryEvent> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|event| event.model.eq_ignore_ascii_case(&watch.username))
+            .take(6)
+            .collect();
+        if history.is_empty() {
+            ui.label(
+                RichText::new("No live/offline changes recorded yet.")
+                    .small()
+                    .color(pal.muted),
+            );
+        } else {
+            ui.add_space(2.0);
+            for event in history {
+                ui.label(
+                    RichText::new(format!(
+                        "{}  {}",
+                        fmt_time(event.at_ms),
+                        if event.live { "live" } else { "offline" }
+                    ))
+                    .small()
+                    .color(if event.live { pal.ok } else { pal.muted }),
+                );
+            }
+        }
+    }
+
+    fn add_watch(&mut self) {
+        self.error.clear();
+        let name = match api::normalize_username(&self.new_model) {
+            Ok(name) => name,
+            Err(err) => {
+                self.error = err.to_string();
+                return;
+            }
+        };
+        if self
+            .watches
+            .iter()
+            .any(|watch| watch.username.eq_ignore_ascii_case(&name))
+        {
+            self.error = format!("{name} is already in the list");
+            return;
+        }
+        self.new_model.clear();
+        self.insert_watch(name, None, false, "unknown".into());
+    }
+
+    fn insert_watch(
+        &mut self,
+        username: String,
+        model_id: Option<u64>,
+        live: bool,
+        status: String,
+    ) {
+        self.watches.push(Watch {
+            username: username.clone(),
+            model_id,
+            auto: true,
+            live,
+            status,
+            note: String::new(),
+            cooldown_until: None,
+            quality: None,
+            max_minutes: None,
+            out: None,
+        });
+        self.watches.sort_by(|a, b| {
+            a.username
+                .to_lowercase()
+                .cmp(&b.username.to_lowercase())
+        });
+        self.selected_watch = Some(username.clone());
+        self.next_poll = None;
+        if !self.monitoring {
+            self.monitoring = true;
+            self.event(EventLevel::Info, "Monitoring started.");
+        }
+        self.save_watches();
+        self.save_prefs();
+        self.event(
+            EventLevel::Info,
+            format!("{username}: added to the list."),
+        );
+    }
+
+    fn remove_watch(&mut self, username: &str) {
+        if let Some(job) = self.active_job_for(username).map(|job| job.id.clone()) {
+            self.stop_job(&job);
+        }
+        self.watches
+            .retain(|watch| !watch.username.eq_ignore_ascii_case(username));
+        if self
+            .watch_settings
+            .as_deref()
+            .is_some_and(|open| open.eq_ignore_ascii_case(username))
+        {
+            self.watch_settings = None;
+            self.watch_draft = None;
+        }
+        self.selected_watch = self.watches.first().map(|watch| watch.username.clone());
+        self.save_watches();
+        self.event(EventLevel::Info, format!("{username}: removed."));
+        if self.watches.is_empty() && self.monitoring {
+            self.monitoring = false;
+            self.save_prefs();
+            self.event(EventLevel::Info, "Monitoring stopped: no models left.");
+        }
+    }
+
+    fn toggle_watch_auto(&mut self, username: &str) {
+        let mut enabled = false;
+        if let Some(watch) = self.watch_mut(username) {
+            watch.auto = !watch.auto;
+            enabled = watch.auto;
+        }
+        self.save_watches();
+        self.event(
+            EventLevel::Info,
+            format!(
+                "{username}: auto record {}.",
+                if enabled { "on" } else { "off" }
+            ),
+        );
+    }
+
+    fn record_watch_now(&mut self, username: &str) {
+        self.error.clear();
+        let Some(watch) = self.watch_by_key(username).cloned() else {
+            return;
+        };
+        if !watch.live {
+            self.error = format!(
+                "{} is offline - {}",
+                watch.username,
+                self.auto_record_hint(&watch)
+            );
+            self.event(EventLevel::Warn, self.error.clone());
+            return;
+        }
+        self.start_watch_recording(username, false);
+        if !self.error.is_empty() {
+            self.event(EventLevel::Error, self.error.clone());
+        }
+    }
+
+    fn stop_watch(&mut self, username: &str) {
+        if let Some(job) = self.active_job_for(username).map(|job| job.id.clone()) {
+            self.stop_job(&job);
+        }
+        if let Some(watch) = self.watch_mut(username) {
+            watch.auto = false;
+            watch.cooldown_until = Some(Instant::now() + RETRY_COOLDOWN);
+        }
+        self.save_watches();
+        self.event(
+            EventLevel::Info,
+            format!("{username}: stopped; auto record off."),
+        );
+    }
+
+    fn auto_record_hint(&self, watch: &Watch) -> &'static str {
+        if !self.monitoring {
+            "start monitoring to check it"
+        } else if watch.auto {
+            "auto record will start it when it is live"
+        } else {
+            "turn auto record on to record it when it is live"
+        }
+    }
+
+    fn spawn_job(
+        &mut self,
+        target: String,
+        auto: bool,
+        segment: f64,
+        max_minutes: f64,
+        quality: String,
+        out: PathBuf,
+    ) -> bool {
+        self.error.clear();
+        if target.trim().is_empty() {
+            self.error = "Enter a model name or stream URL.".into();
+            return false;
+        }
+        let key = target_key(&target);
+        if self
+            .jobs
+            .iter()
+            .any(|job| job.status.active() && target_key(&job.target) == key)
+        {
+            self.error = format!("{target} is already being recorded");
+            return false;
+        }
+        if self.jobs.iter().filter(|job| job.status.active()).count() >= MAX_JOBS {
+            self.error = format!("{MAX_JOBS} recordings are already running - stop one first");
+            return false;
+        }
+        if let Err(err) = fs::create_dir_all(&out) {
+            self.error = format!("cannot create {}: {err}", out.display());
+            return false;
+        }
+        let cli = cli_exe();
+        if !cli.is_file() {
+            self.error = format!("{} is missing - build it with cargo build", cli.display());
+            return false;
+        }
+        if let Err(err) = fs::create_dir_all(&self.state) {
+            self.error = format!("cannot create {}: {err}", self.state.display());
+            return false;
+        }
+
+        let now = now_ms();
+        let base = now as u32;
+        let mut id = format!("{base:08x}");
+        let mut salt = 1u32;
+        while self.jobs.iter().any(|job| job.id == id) {
+            id = format!("{:08x}", base.wrapping_add(salt));
+            salt += 1;
+        }
+        let log_path = self.state.join(format!("{id}.log"));
+        let stop_path = self.state.join(format!("{id}.stop"));
+        let _ = fs::remove_file(&stop_path);
+
+        let log_file = match File::create(&log_path) {
+            Ok(file) => file,
+            Err(err) => {
+                self.error = format!("cannot create the job log: {err}");
+                return false;
+            }
+        };
+        let log_err = match log_file.try_clone() {
+            Ok(file) => file,
+            Err(err) => {
+                self.error = format!("cannot open the job log: {err}");
+                return false;
+            }
+        };
+
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(&self.root)
+            .arg(&target)
+            .arg("-o")
+            .arg(&out)
+            .arg("-q")
+            .arg(&quality);
+        if segment > 0.0 {
+            command.arg("--segment-minutes").arg(minutes_arg(segment));
+        }
+        if max_minutes > 0.0 {
+            command.arg("--max-minutes").arg(minutes_arg(max_minutes));
+        }
+        command.arg(if self.mp4 { "--mp4" } else { "--no-mp4" });
+        if !self.keep_ts {
+            command.arg("--delete-ts");
+        }
+        command.env("STRIPCHAT_STOP_FILE", &stop_path);
+        command.stdout(Stdio::from(log_file));
+        command.stderr(Stdio::from(log_err));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        match command.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                let job = Job {
+                    id: id.clone(),
+                    target,
+                    quality: quality.clone(),
+                    out,
+                    pid,
+                    started_ms: now,
+                    ended_ms: None,
+                    status: Status::Starting,
+                    note: String::new(),
+                    auto,
+                    log_path,
+                    stop_path,
+                    child: Some(child),
+                    tail: Vec::new(),
+                    tail_len: 0,
+                    stopping_at: None,
+                };
+                self.jobs.insert(0, job);
+                self.prune_jobs();
+                self.save_jobs();
+                true
+            }
+            Err(err) => {
+                self.error = format!("could not start the recorder: {err}");
+                false
+            }
+        }
+    }
+
+    fn start_watch_recording(&mut self, username: &str, auto: bool) {
+        let Some(watch) = self.watch_by_key(username).cloned() else {
+            return;
+        };
+        let quality = self.watch_quality(&watch);
+        let max_minutes = self.watch_max_minutes(&watch);
+        let segment = self.segment;
+        let out = self.watch_base(&watch);
+        if self.spawn_job(
+            watch.username.clone(),
+            auto,
+            segment,
+            max_minutes,
+            quality,
+            out,
+        ) {
+            if let Some(watched) = self.watch_mut(&watch.username) {
+                watched.cooldown_until = Some(Instant::now() + RETRY_COOLDOWN);
+            }
+            self.event(
+                EventLevel::Info,
+                format!(
+                    "{}: {} started",
+                    watch.username,
+                    if auto { "auto record" } else { "recording" }
+                ),
+            );
+        } else if !self.error.is_empty() {
+            self.event(EventLevel::Error, self.error.clone());
+        }
+    }
+
+    fn poll_watches(&mut self) {
+        let received = self.poll_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(Ok(result))) => {
+                self.poll_rx = None;
+                self.apply_poll(result);
+            }
+            Some(Ok(Err(err))) => {
+                self.poll_rx = None;
+                self.error = err.clone();
+                self.event(
+                    EventLevel::Error,
+                    format!("Status check failed: {err}"),
+                );
+                self.next_poll = self
+                    .monitoring
+                    .then(|| Instant::now() + Duration::from_secs(self.poll));
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.poll_rx = None;
+                self.next_poll = self
+                    .monitoring
+                    .then(|| Instant::now() + Duration::from_secs(self.poll));
+            }
+            _ => {}
+        }
+
+        if self.poll_rx.is_none()
+            && self.monitoring
+            && !self.watches.is_empty()
+            && self.next_poll.is_none_or(|at| Instant::now() >= at)
+        {
+            self.spawn_watch_poll();
+        }
+    }
+
+    fn spawn_watch_poll(&mut self) {
+        let targets: Vec<(String, Option<u64>)> = self
+            .watches
+            .iter()
+            .map(|watch| (watch.username.clone(), watch.model_id))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.poll_rx = Some(rx);
+        self.next_poll = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(poll_targets(targets));
+        });
+    }
+
+    fn apply_poll(&mut self, result: PollResult) {
+        self.error.clear();
+        let mut messages = Vec::new();
+        let mut changes = Vec::new();
+        for (username, id) in result.resolved {
+            if let Some(watch) = self.watch_mut(&username) {
+                watch.model_id = Some(id);
+            }
+        }
+        let found: HashSet<u64> = result.statuses.iter().map(|model| model.id).collect();
+        for model in &result.statuses {
+            if let Some(watch) = self
+                .watches
+                .iter_mut()
+                .find(|watch| watch.model_id == Some(model.id))
+            {
+                let was_live = watch.live;
+                watch.live = model.live;
+                watch.status = model.status.clone();
+                watch.note.clear();
+                if was_live != model.live {
+                    messages.push(format!(
+                        "{}: {}",
+                        watch.username,
+                        if model.live { "live" } else { "offline" }
+                    ));
+                    changes.push((watch.username.clone(), model.live));
+                }
+            }
+        }
+        for watch in &mut self.watches {
+            if let Some(id) = watch.model_id {
+                if !found.contains(&id) {
+                    if watch.live {
+                        messages.push(format!("{}: offline", watch.username));
+                        changes.push((watch.username.clone(), false));
+                    }
+                    watch.live = false;
+                    watch.status = "offline".into();
+                }
+            }
+        }
+        for message in messages {
+            self.event(EventLevel::Info, message);
+        }
+        for (model, live) in changes {
+            self.record_history(&model, live);
+        }
+        for (username, err) in result.errors {
+            if let Some(watch) = self.watch_mut(&username) {
+                watch.live = false;
+                watch.status = "unknown".into();
+                watch.note = err.clone();
+            }
+            self.event(
+                EventLevel::Warn,
+                format!("{username}: {err}"),
+            );
+        }
+        self.next_poll = self
+            .monitoring
+            .then(|| Instant::now() + Duration::from_secs(self.poll));
+        self.save_watches();
+        self.run_watch_actions();
+    }
+
+    fn run_watch_actions(&mut self) {
+        if !self.monitoring {
+            return;
+        }
+        let now = Instant::now();
+        let mut start = Vec::new();
+        let mut stop = Vec::new();
+        for watch in &self.watches {
+            let active = self
+                .active_job_for(&watch.username)
+                .map(|job| job.id.clone());
+            if watch.auto
+                && watch.live
+                && active.is_none()
+                && watch.cooldown_until.is_none_or(|at| now >= at)
+            {
+                start.push(watch.username.clone());
+            }
+            if self.stop_offline && !watch.live {
+                if let Some(id) = active {
+                    stop.push(id);
+                }
+            }
+        }
+        for username in start {
+            self.start_watch_recording(&username, true);
+        }
+        for id in stop {
+            self.stop_job(&id);
+        }
+    }
+
+    fn stop_job(&mut self, id: &str) {
+        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else {
+            return;
+        };
+        if !job.alive() {
+            return;
+        }
+        let _ = fs::write(&job.stop_path, "stop");
+        job.status = Status::Stopping;
+        job.stopping_at = Some(Instant::now());
+    }
+
+    fn active_job_for(&self, target: &str) -> Option<&Job> {
+        let key = target_key(target);
+        self.jobs
+            .iter()
+            .find(|job| job.status.active() && target_key(&job.target) == key)
+    }
+
+    fn watch_by_key(&self, key: &str) -> Option<&Watch> {
+        self.watches
+            .iter()
+            .find(|watch| watch.username.eq_ignore_ascii_case(key))
+    }
+
+    fn watch_mut(&mut self, key: &str) -> Option<&mut Watch> {
+        self.watches
+            .iter_mut()
+            .find(|watch| watch.username.eq_ignore_ascii_case(key))
+    }
+
+    fn watch_mut_for_target(&mut self, target: &str) -> Option<&mut Watch> {
+        let key = target_key(target);
+        self.watches
+            .iter_mut()
+            .find(|watch| target_key(&watch.username) == key)
+    }
+
+    fn last_file_for(&self, username: &str) -> Option<String> {
+        self.watch_totals
+            .get(username)
+            .and_then(|totals| totals.last_file.clone())
+    }
+
+    fn poll(&mut self) {
+        let now = now_ms();
+        let mut changed = false;
+        let mut ended: Vec<(String, bool, Status, String, bool)> = Vec::new();
+        for job in self.jobs.iter_mut() {
+            let size = fs::metadata(&job.log_path).map(|meta| meta.len()).unwrap_or(0);
+            if size != job.tail_len {
+                let tail = read_tail(&job.log_path, 96 * 1024);
+                job.tail = tail.lines().map(str::to_string).collect();
+                job.tail_len = size;
+            }
+            if let Some(child) = job.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status.code().unwrap_or(-1);
+                        refresh_job_tail(job);
+                        job.apply_exit(code, now);
+                        let maxed = job.status == Status::Finished && hit_max(&job.tail);
+                        ended.push((
+                            job.target.clone(),
+                            job.auto,
+                            job.status,
+                            job.note.clone(),
+                            maxed,
+                        ));
+                        changed = true;
+                    }
+                    Ok(None) => {
+                        if job.status != Status::Stopping {
+                            let next = next_status(job.status, &job.tail);
+                            if next != job.status {
+                                job.status = next;
+                                job.note = status_note(&job.tail);
+                                changed = true;
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else if job.status.active() {
+                if pid_alive(job.pid) {
+                    if job.status != Status::Stopping {
+                        let next = next_status(job.status, &job.tail);
+                        if next != job.status {
+                            job.status = next;
+                            job.note = status_note(&job.tail);
+                            changed = true;
+                        }
+                    }
+                } else {
+                    refresh_job_tail(job);
+                    let maxed = hit_max(&job.tail);
+                    job.status = Status::Ended;
+                    job.ended_ms = Some(now);
+                    ended.push((
+                        job.target.clone(),
+                        job.auto,
+                        job.status,
+                        "the recorder process ended".into(),
+                        maxed,
+                    ));
+                    changed = true;
+                }
+            }
+            if let Some(started) = job.stopping_at {
+                if started.elapsed() > Duration::from_secs(20) && job.alive() {
+                    if let Some(child) = job.child.as_mut() {
+                        let _ = child.kill();
+                    }
+                    job.status = Status::Stopped;
+                    job.ended_ms = Some(now);
+                    job.child = None;
+                    ended.push((
+                        job.target.clone(),
+                        job.auto,
+                        job.status,
+                        "stopped".into(),
+                        false,
+                    ));
+                    changed = true;
+                }
+            }
+        }
+        for (target, auto, status, note, maxed) in ended {
+            if maxed {
+                let mut was_auto = false;
+                if let Some(watch) = self.watch_mut_for_target(&target) {
+                    was_auto = watch.auto;
+                    watch.auto = false;
+                    watch.cooldown_until = Some(Instant::now() + RETRY_COOLDOWN);
+                }
+                self.save_watches();
+                self.event(
+                    EventLevel::Info,
+                    format!(
+                        "{target}: maximum recording time reached{}.",
+                        if was_auto { "; auto record off" } else { "" }
+                    ),
+                );
+            } else if auto {
+                if let Some(watch) = self.watch_mut_for_target(&target) {
+                    watch.cooldown_until = Some(Instant::now() + RETRY_COOLDOWN);
+                }
+            }
+            let level = if status == Status::Error {
+                EventLevel::Error
+            } else {
+                EventLevel::Info
+            };
+            self.event(
+                level,
+                format!(
+                    "{target}: {}",
+                    if note.is_empty() {
+                        status.label().to_string()
+                    } else {
+                        note
+                    }
+                ),
+            );
+        }
+        if changed {
+            self.prune_jobs();
+            self.save_jobs();
+        }
+
+        self.poll_watches();
+        self.drain_part_recovery();
+
+        if self
+            .parts_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+        {
+            self.parts_at = Some(Instant::now());
+            self.start_part_recovery();
+        }
+
+        if self
+            .totals_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+        {
+            self.refresh_totals();
+            self.totals_at = Some(Instant::now());
+        }
+    }
+
+    /// Convert `.part` files left by a crashed or killed recorder.
+    fn start_part_recovery(&mut self) {
+        if self.part_rx.is_some() {
+            self.parts_again = true;
+            return;
+        }
+        let mut folders = vec![self.out_path()];
+        for watch in &self.watches {
+            folders.push(self.watch_base(watch));
+        }
+        folders.sort();
+        folders.dedup();
+        let protected: Vec<PathBuf> = self
+            .watches
+            .iter()
+            .filter(|watch| self.active_job_for(&watch.username).is_some())
+            .map(|watch| self.watch_folder(watch))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.part_rx = Some(rx);
+        std::thread::spawn(move || {
+            for folder in folders {
+                let mut parts = Vec::new();
+                collect_parts(&folder, 0, &protected, &mut parts);
+                for path in parts {
+                    let _ = tx.send(finish_part(&path));
+                }
+            }
+        });
+    }
+
+    fn drain_part_recovery(&mut self) {
+        let mut messages = Vec::new();
+        let mut done = false;
+        if let Some(rx) = &self.part_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(text) => messages.push(text),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            self.event(EventLevel::Info, message);
+        }
+        if done {
+            self.part_rx = None;
+            if self.parts_again {
+                self.parts_again = false;
+                self.start_part_recovery();
+            }
+        }
+    }
+
+    fn refresh_totals(&mut self) {
+        let watch_roots: Vec<(String, PathBuf)> = self
+            .watches
+            .iter()
+            .map(|watch| (watch.username.clone(), self.watch_base(watch)))
+            .collect();
+        self.watch_totals.clear();
+        for (username, base) in watch_roots {
+            let folder = base.join(safe_name(&username));
+            let mut totals = ModelTotals::default();
+            scan_totals(&folder, 0, &mut totals);
+            self.watch_totals.insert(username, totals);
+        }
+    }
+
+    fn load_prefs(&mut self) {
+        let Ok(text) = fs::read_to_string(&self.prefs_file) else {
+            return;
+        };
+        let Ok(prefs) = serde_json::from_str::<Prefs>(&text) else {
+            return;
+        };
+        if let Some(quality) = prefs.quality {
+            if QUALITIES.contains(&quality.as_str()) {
+                self.quality = quality;
+            }
+        }
+        if let Some(out) = prefs.out {
+            if !out.is_empty() {
+                self.out = out;
+            }
+        }
+        self.mp4 = prefs.mp4.unwrap_or(self.mp4);
+        self.keep_ts = prefs
+            .keep_ts
+            .or_else(|| prefs.delete_ts.map(|delete| !delete))
+            .unwrap_or(self.keep_ts);
+        self.poll = prefs.poll.unwrap_or(self.poll).clamp(15, 900);
+        self.segment = prefs.segment.unwrap_or(self.segment).max(0.0);
+        self.max_minutes = prefs.max_minutes.unwrap_or(self.max_minutes).max(0.0);
+        self.stop_offline = prefs.stop_offline.unwrap_or(true);
+        self.monitoring = prefs.monitoring.unwrap_or(true);
+        self.dark = prefs.dark.unwrap_or(false);
+        self.activity_open = prefs.activity_open.unwrap_or(true);
+    }
+
+    fn save_prefs(&self) {
+        let prefs = Prefs {
+            quality: Some(self.quality.clone()),
+            out: Some(self.out.clone()),
+            mp4: Some(self.mp4),
+            delete_ts: None,
+            keep_ts: Some(self.keep_ts),
+            poll: Some(self.poll),
+            segment: Some(self.segment),
+            max_minutes: Some(self.max_minutes),
+            monitoring: Some(self.monitoring),
+            stop_offline: Some(self.stop_offline),
+            dark: Some(self.dark),
+            activity_open: Some(self.activity_open),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&prefs) {
+            let _ = fs::write(&self.prefs_file, text);
+        }
+    }
+
+    fn load_watches(&mut self) {
+        let Ok(text) = fs::read_to_string(&self.watch_file) else {
+            return;
+        };
+        let Ok(records) = serde_json::from_str::<Vec<WatchRecord>>(&text) else {
+            return;
+        };
+        for record in records {
+            let name = record.username.trim();
+            if name.is_empty()
+                || self
+                    .watches
+                    .iter()
+                    .any(|watch| watch.username.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            self.watches.push(Watch {
+                username: name.to_string(),
+                model_id: record.model_id,
+                auto: record.auto,
+                live: false,
+                status: "unknown".into(),
+                note: String::new(),
+                cooldown_until: None,
+                quality: record.quality.filter(|q| QUALITIES.contains(&q.as_str())),
+                max_minutes: record.max_minutes.filter(|m| *m > 0.0),
+                out: record.out.filter(|out| !out.trim().is_empty()),
+            });
+        }
+        self.watches.sort_by(|a, b| {
+            a.username
+                .to_lowercase()
+                .cmp(&b.username.to_lowercase())
+        });
+        self.selected_watch = self.watches.first().map(|watch| watch.username.clone());
+    }
+
+    fn save_watches(&self) {
+        let records: Vec<WatchRecord> = self
+            .watches
+            .iter()
+            .map(|watch| WatchRecord {
+                username: watch.username.clone(),
+                model_id: watch.model_id,
+                auto: watch.auto,
+                quality: watch.quality.clone(),
+                max_minutes: watch.max_minutes,
+                out: watch.out.clone(),
+            })
+            .collect();
+        if let Ok(text) = serde_json::to_string_pretty(&records) {
+            let _ = fs::write(&self.watch_file, text);
+        }
+    }
+
+    fn load_history(&mut self) {
+        let Ok(text) = fs::read_to_string(&self.history_file) else {
+            return;
+        };
+        if let Ok(events) = serde_json::from_str::<Vec<HistoryEvent>>(&text) {
+            self.history = events;
+        }
+    }
+
+    fn save_history(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(&self.history) {
+            let _ = fs::write(&self.history_file, text);
+        }
+    }
+
+    fn record_history(&mut self, model: &str, live: bool) {
+        self.history.push(HistoryEvent {
+            at_ms: now_ms(),
+            model: model.to_string(),
+            live,
+        });
+        if self.history.len() > 500 {
+            let drop = self.history.len() - 500;
+            self.history.drain(0..drop);
+        }
+        self.save_history();
+    }
+
+    fn load_jobs(&mut self) {
+        let Ok(text) = fs::read_to_string(&self.jobs_file) else {
+            return;
+        };
+        let Ok(records) = serde_json::from_str::<Vec<JobRecord>>(&text) else {
+            return;
+        };
+        for record in records {
+            let mut status = Status::from_name(&record.status);
+            let mut ended = record.ended_ms;
+            let alive = pid_alive(record.pid);
+            if status.active() && !alive {
+                status = Status::Ended;
+                ended = Some(now_ms());
+            }
+            let log_path = self.state.join(format!("{}.log", record.id));
+            let stop_path = self.state.join(format!("{}.stop", record.id));
+            let tail = read_tail(&log_path, 96 * 1024);
+            let tail_len = fs::metadata(&log_path).map(|meta| meta.len()).unwrap_or(0);
+            self.jobs.push(Job {
+                id: record.id,
+                target: record.target,
+                quality: record.quality,
+                out: PathBuf::from(record.out),
+                pid: record.pid,
+                started_ms: record.started_ms,
+                ended_ms: ended,
+                status,
+                note: record.note,
+                auto: record.auto,
+                log_path,
+                stop_path,
+                child: None,
+                tail: tail.lines().map(str::to_string).collect(),
+                tail_len,
+                stopping_at: None,
+            });
+        }
+        self.jobs.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));
+        self.prune_jobs();
+    }
+
+    fn save_jobs(&self) {
+        let records: Vec<JobRecord> = self
+            .jobs
+            .iter()
+            .map(|job| JobRecord {
+                id: job.id.clone(),
+                target: job.target.clone(),
+                quality: job.quality.clone(),
+                out: job.out.to_string_lossy().into_owned(),
+                pid: job.pid,
+                started_ms: job.started_ms,
+                ended_ms: job.ended_ms,
+                status: job.status.name().into(),
+                note: job.note.clone(),
+                auto: job.auto,
+            })
+            .collect();
+        if let Ok(text) = serde_json::to_string(&records) {
+            let _ = fs::write(&self.jobs_file, text);
+        }
+    }
+
+    fn prune_jobs(&mut self) {
+        if self.jobs.len() <= KEEP_JOBS {
+            return;
+        }
+        let remove_count = self.jobs.len() - KEEP_JOBS;
+        let mut ended: Vec<&Job> = self
+            .jobs
+            .iter()
+            .filter(|job| !job.status.active())
+            .collect();
+        ended.sort_by_key(|job| job.started_ms);
+        let remove: HashSet<String> = ended
+            .into_iter()
+            .take(remove_count)
+            .map(|job| job.id.clone())
+            .collect();
+        let mut paths = Vec::new();
+        self.jobs.retain(|job| {
+            if remove.contains(&job.id) {
+                paths.push((job.log_path.clone(), job.stop_path.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (log, stop) in paths {
+            let _ = fs::remove_file(log);
+            let _ = fs::remove_file(stop);
+        }
+    }
+
+    fn activity(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette();
+        let muted = pal.muted;
+        let mut hide = false;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("ACTIVITY").small().strong().color(muted));
+            ui.label(
+                RichText::new("live checks, recordings and errors")
+                    .small()
+                    .color(muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Hide")
+                    .on_hover_text("Hide the activity panel.")
+                    .clicked()
+                {
+                    hide = true;
+                }
+            });
+        });
+        ui.add_space(2.0);
+        egui::ScrollArea::vertical()
+            .id_salt("events")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.events.is_empty() {
+                    ui.label(RichText::new("No activity yet.").color(muted));
+                    return;
+                }
+                for line in &self.events {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("[{}] {}", line.at, line.text))
+                                .small()
+                                .monospace()
+                                .color(line.level.color(pal)),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        if hide {
+            self.activity_open = false;
+            self.save_prefs();
+        }
+    }
+}
+
+impl eframe::App for RecorderApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll();
+        self.handle_close(ui.ctx());
+        self.fit_window(ui.ctx());
+        let error = self.error.clone();
+        let active = self.jobs.iter().filter(|job| job.status.active()).count();
+        let pal = self.palette();
+        let muted = pal.muted;
+        let models_word = if self.watches.len() == 1 {
+            "model"
+        } else {
+            "models"
+        };
+        let recordings_word = if active == 1 { "recording" } else { "recordings" };
+
+        egui::Panel::top("header").show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                let (text, color) = if error.is_empty() {
+                    ("ready".to_string(), muted)
+                } else {
+                    (error.clone(), pal.danger)
+                };
+                ui.label(RichText::new(text).small().color(color));
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let next_check = if self.monitoring {
+                            if self.poll_rx.is_some() {
+                                " · checking...".to_string()
+                            } else if let Some(at) = self.next_poll {
+                                let seconds = at
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs();
+                                format!(" · next check in {seconds}s")
+                            } else {
+                                " · next check soon".to_string()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} · {} {} · {} · every {}s{} · quality {}",
+                                self.watches.len(),
+                                models_word,
+                                active,
+                                recordings_word,
+                                if self.ffmpeg_ready {
+                                    "ffmpeg ready"
+                                } else {
+                                    "ffmpeg missing"
+                                },
+                                self.poll,
+                                next_check,
+                                self.quality
+                            ))
+                            .small()
+                            .color(muted),
+                        );
+                    },
+                );
+            });
+            ui.add_space(3.0);
+        });
+        if self.activity_open {
+            egui::Panel::bottom("activity")
+                .resizable(true)
+                .default_size(150.0)
+                .show(ui, |ui| self.activity(ui));
+        } else {
+            egui::Panel::bottom("activity_bar").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("ACTIVITY · {} events", self.events.len()))
+                            .small()
+                            .strong()
+                            .color(muted),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .small_button("Show")
+                                .on_hover_text("Show the activity panel.")
+                                .clicked()
+                            {
+                                self.activity_open = true;
+                                self.save_prefs();
+                            }
+                        },
+                    );
+                });
+                ui.add_space(2.0);
+            });
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.settings_open {
+                self.global_settings(ui);
+            } else if self.watch_settings.is_some() {
+                self.watch_settings_panel(ui);
+            } else {
+                self.models_view(ui);
+            }
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(600));
+    }
+}
+
+fn poll_targets(targets: Vec<(String, Option<u64>)>) -> Result<PollResult, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    runtime.block_on(async move {
+        let client = api::client(&Options::default()).map_err(|err| err.to_string())?;
+        let mut resolved = Vec::new();
+        let mut errors = Vec::new();
+        let mut ids = Vec::new();
+        for (username, known) in targets {
+            let id = match known {
+                Some(id) => Some(id),
+                None => match api::model_id(&client, &username).await {
+                    Ok(id) => {
+                        resolved.push((username.clone(), id));
+                        Some(id)
+                    }
+                    Err(err) => {
+                        errors.push((username, err.to_string()));
+                        None
+                    }
+                },
+            };
+            if let Some(id) = id {
+                ids.push(id);
+            }
+        }
+        let statuses = api::statuses(&client, &ids)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(PollResult {
+            resolved,
+            statuses,
+            errors,
+        })
+    })
+}
+
+fn hit_max(lines: &[String]) -> bool {
+    lines.iter().any(|line| line.contains(MAX_MARKER))
+}
+
+fn parse_status(lines: &[String]) -> Status {
+    for line in lines.iter().rev() {
+        let lower = line.to_lowercase();
+        if lower.contains("checking again in") {
+            return Status::Waiting;
+        }
+        if lower.contains("recording from segment")
+            || lower.contains("segments,")
+            || lower.contains("starting a new file")
+        {
+            return Status::Recording;
+        }
+    }
+    Status::Starting
+}
+
+/// Recording is sticky: its progress line scrolls out of the tail on long runs.
+fn next_status(current: Status, lines: &[String]) -> Status {
+    let next = parse_status(lines);
+    if current == Status::Recording && next == Status::Starting {
+        current
+    } else {
+        next
+    }
+}
+
+fn status_note(lines: &[String]) -> String {
+    for line in lines.iter().rev() {
+        let lower = line.to_lowercase();
+        if lower.contains("checking again in") {
+            if lower.contains("advert") {
+                return "the model may be live; the CDN served only an advert/preview".into();
+            }
+            return "the model is offline - checking again".into();
+        }
+        if lower.contains("warning:") {
+            return line
+                .split("warning:")
+                .nth(1)
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+fn style(ctx: &egui::Context, pal: Palette) {
+    let mut visuals = if pal.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.override_text_color = Some(pal.ink);
+    visuals.panel_fill = pal.panel;
+    visuals.window_fill = pal.window;
+    visuals.extreme_bg_color = pal.field;
+    visuals.faint_bg_color = pal.faint;
+    visuals.widgets.inactive.bg_fill = pal.inactive;
+    visuals.widgets.hovered.bg_fill = pal.hovered;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, pal.border);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
+    visuals.window_stroke = egui::Stroke::new(1.0, pal.border);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_fill = ACCENT;
+    visuals.hyperlink_color = ACCENT;
+    let radius = egui::CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = radius;
+    visuals.widgets.hovered.corner_radius = radius;
+    visuals.widgets.active.corner_radius = radius;
+    visuals.widgets.noninteractive.corner_radius = radius;
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    });
+}
+
+fn app_root() -> PathBuf {
+    // Launched from the project (or from start_gui.bat, which cds to the
+    // script folder): keep state and recordings next to Cargo.toml. A copied
+    // build that runs beside its own recordings keeps them in its folder.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if cwd.join("Cargo.toml").is_file() || cwd.join("recordings").is_dir() {
+        return cwd;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn cli_exe() -> PathBuf {
+    let name = if cfg!(windows) {
+        "stripchat-recorder.exe"
+    } else {
+        "stripchat-recorder"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn ffmpeg_available() -> bool {
+    let mut command = Command::new("ffmpeg");
+    command.arg("-version");
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn other_instance(lock: &Path) -> Option<u32> {
+    let text = fs::read_to_string(lock).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let pid = value.get("pid")?.as_u64()? as u32;
+    (pid != std::process::id() && pid_alive(pid)).then_some(pid)
+}
+
+fn open_folder(path: &Path) {
+    let _ = fs::create_dir_all(path);
+    let _ = open::that(path);
+}
+
+fn safe_name(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "model".into()
+    } else {
+        cleaned
+    }
+}
+
+fn scan_totals(dir: &Path, depth: usize, totals: &mut ModelTotals) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_totals(&path, depth + 1, totals);
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        let ext = ext.to_lowercase();
+        if !MEDIA.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        totals.bytes = totals.bytes.saturating_add(meta.len());
+        totals.files += 1;
+        if mtime >= totals.last_ms {
+            totals.last_ms = mtime;
+            totals.last_file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+        }
+        if ext != "ts" {
+            if let Some(start) = file_start_ms(&path) {
+                if mtime > start {
+                    totals.seconds = totals.seconds.saturating_add((mtime - start) / 1000);
+                }
+            }
+        }
+    }
+}
+
+fn collect_parts(dir: &Path, depth: usize, protected: &[PathBuf], out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_parts(&path, depth + 1, protected, out);
+            continue;
+        }
+        if protected.iter().any(|folder| path.starts_with(folder)) {
+            continue;
+        }
+        let is_part = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
+        if !is_part {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(120));
+        if old {
+            out.push(path);
+        }
+    }
+}
+
+/// Turn a leftover `.part` into a file that opens in a player.
+fn finish_part(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if size == 0 {
+        let _ = fs::remove_file(path);
+        return format!("{name}: empty file removed");
+    }
+    if !file_is_idle(path) {
+        return format!("{name}: still being written, left alone");
+    }
+    let container = if part_is_ts(path) { "ts" } else { "mp4" };
+    let target = path.with_extension(container);
+    let mp4_target = path.with_extension("mp4");
+    if remux_file(path, &mp4_target) {
+        return match fs::remove_file(path) {
+            Ok(()) => format!("{name}: recovered as {}", file_label(&mp4_target)),
+            Err(_) => {
+                let _ = fs::remove_file(&mp4_target);
+                format!("{name}: still in use, left alone")
+            }
+        };
+    }
+    let _ = fs::remove_file(&mp4_target);
+    match fs::rename(path, &target) {
+        Ok(()) => format!("{name}: recovered as {}", file_label(&target)),
+        Err(err) => format!("{name}: could not recover the file ({err})"),
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn file_is_idle(path: &Path) -> bool {
+    let first = fs::metadata(path).map(|meta| meta.len()).ok();
+    std::thread::sleep(Duration::from_millis(1500));
+    let second = fs::metadata(path).map(|meta| meta.len()).ok();
+    first.is_some() && first == second
+}
+
+fn part_is_ts(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first).is_ok() && first[0] == 0x47
+}
+
+fn remux_file(source: &Path, target: &Path) -> bool {
+    let mut command = Command::new("ffmpeg");
+    command
+        .arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(source)
+        .arg("-c")
+        .arg("copy")
+        .arg("-movflags")
+        .arg("+faststart")
+        .arg(target);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn file_start_ms(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut parts = stem.rsplit('_');
+    let millis: u32 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let date = parts.next()?;
+    if date.len() != 8 || time.len() != 6 || millis > 999 {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(date, "%Y%m%d").ok()?;
+    let time = chrono::NaiveTime::parse_from_str(time, "%H%M%S").ok()?;
+    let local = date
+        .and_time(time)
+        .and_local_timezone(chrono::Local)
+        .single()?;
+    Some((local.timestamp_millis() as u64).saturating_add(millis as u64))
+}
+
+fn fmt_minutes(minutes: f64) -> String {
+    if minutes.fract().abs() < 0.001 {
+        format!("{minutes:.0}")
+    } else {
+        format!("{minutes:.1}")
+    }
+}
+
+fn minutes_arg(minutes: f64) -> String {
+    let value = (minutes.max(0.0) * 100.0).ceil() / 100.0;
+    format!("{value:.2}")
+}
+
+fn human_time(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = seconds % 3600 / 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+fn read_tail(path: &Path, max: u64) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if len > max {
+        let _ = file.seek(SeekFrom::Start(len - max));
+    }
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn refresh_job_tail(job: &mut Job) {
+    let tail = read_tail(&job.log_path, 96 * 1024);
+    job.tail = tail.lines().map(str::to_string).collect();
+    job.tail_len = fs::metadata(&job.log_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fmt_duration_ms(ms: u64) -> String {
+    let total = ms / 1000;
+    let hours = total / 3600;
+    let minutes = total % 3600 / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn fmt_time(ms: u64) -> String {
+    let time = UNIX_EPOCH + Duration::from_millis(ms);
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+fn human_size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if value < 1024.0 || unit == "GB" {
+            return if unit == "B" {
+                format!("{value:.0} {unit}")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+        value /= 1024.0;
+    }
+    format!("{value:.1} GB")
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const WAIT_TIMEOUT: u32 = 0x102;
+
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE | QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let state = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        state == WAIT_TIMEOUT
+    }
+}
+
+#[cfg(not(windows))]
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn target_key(raw: &str) -> String {
+    let text = raw.trim().to_lowercase();
+    if text.is_empty() {
+        return String::new();
+    }
+    let without_scheme = text.split_once("://").map(|(_, rest)| rest).unwrap_or(&text);
+    let host_end = without_scheme.find('/').unwrap_or(without_scheme.len());
+    let host = &without_scheme[..host_end];
+    if host.contains("stripchat") || host.contains("strpst") {
+        let path = &without_scheme[host_end..];
+        if let Some(name) = path.split(['/', '?', '#']).find(|part| !part.is_empty()) {
+            return format!("user:{}", name.trim_start_matches('@'));
+        }
+    }
+    if text.starts_with("http://") || text.starts_with("https://") || text.ends_with(".m3u8") {
+        return format!("url:{text}");
+    }
+    format!("user:{}", text.trim_start_matches('@'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        file_start_ms, fmt_minutes, hit_max, human_time, minutes_arg, safe_name, target_key,
+    };
+    use crate::record::MAX_MARKER;
+    use chrono::TimeZone;
+    use std::path::Path;
+
+    #[test]
+    fn normalizes_room_keys() {
+        assert_eq!(target_key("SomeModel"), "user:somemodel");
+        assert_eq!(
+            target_key("https://ita.stripchat.com/SomeModel/profile"),
+            "user:somemodel"
+        );
+        assert_eq!(target_key("@SomeModel"), "user:somemodel");
+        assert!(target_key("https://cdn.example/live.m3u8").starts_with("url:"));
+    }
+
+    #[test]
+    fn keeps_model_folder_names_safe() {
+        assert_eq!(safe_name("SomeModel"), "SomeModel");
+        assert_eq!(safe_name("a/b"), "a_b");
+    }
+
+    #[test]
+    fn parses_recording_start_from_the_file_name() {
+        let start = file_start_ms(Path::new("model_20251209_221500_123.mp4"))
+            .expect("timestamp in the file name");
+        let local = chrono::Local
+            .timestamp_millis_opt(start as i64)
+            .single()
+            .expect("local time");
+        assert_eq!(
+            local.format("%Y%m%d_%H%M%S_%3f").to_string(),
+            "20251209_221500_123"
+        );
+        assert!(file_start_ms(Path::new("renamed.mp4")).is_none());
+    }
+
+    #[test]
+    fn formats_recorded_time() {
+        assert_eq!(human_time(0), "0m");
+        assert_eq!(human_time(125), "2m");
+        assert_eq!(human_time(3661), "1h 01m");
+    }
+
+    #[test]
+    fn formats_minutes_for_the_recorder() {
+        assert_eq!(minutes_arg(120.0), "120.00");
+        assert_eq!(minutes_arg(0.001), "0.01");
+        assert_eq!(fmt_minutes(120.0), "120");
+        assert_eq!(fmt_minutes(10.5), "10.5");
+    }
+
+    #[test]
+    fn finds_the_maximum_time_marker() {
+        assert!(hit_max(&[format!(
+            "[23:00:00] {MAX_MARKER} (10.0 min) - stopping"
+        )]));
+        assert!(!hit_max(&["[23:00:00] recording from segment 1".into()]));
+    }
+}

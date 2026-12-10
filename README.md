@@ -1,0 +1,141 @@
+# Stripchat Recorder (Rust)
+
+A live stream recorder for Stripchat, rewritten in Rust. Two programs share one
+core:
+
+- `stripchat-recorder` — command line recorder and status checker
+- `stripchat-ui` — desktop window (egui), no browser and no server
+
+The window follows a list of models and records them when they go live. No
+account, login or cookie is used.
+ffmpeg is used only to remux a finished recording into a faststart `.mp4`. The
+Python version is kept in `legacy-python/` for reference.
+
+## Build
+
+```bash
+cargo build --release
+```
+
+Binaries land in `target/release/`:
+
+- `stripchat-recorder.exe`
+- `stripchat-ui.exe`
+
+Requirements: Rust 1.85 or newer, ffmpeg on PATH for the MP4 remux, and an
+internet connection.
+
+## Command line
+
+```bash
+# record a model now, best quality, into recordings/<name>/
+stripchat-recorder some_model
+
+# wait for the model and record when the stream starts
+stripchat-recorder https://stripchat.com/some_model --wait
+
+# 720p, a new file every 30 minutes
+stripchat-recorder some_model -q 720p --segment-minutes 30
+
+# status only: exit 0 live, 3 offline, 4 advert/preview
+stripchat-recorder --check some_model
+```
+
+Stop with `Ctrl+C`: the current file is closed and remuxed. A stop file can do
+the same (see the desktop app).
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `target` | — | username, room URL, or a direct `.m3u8` URL |
+| `-o, --out DIR` | `recordings` | output folder |
+| `-q, --quality` | `best` | `best`, `worst`, or a height such as `1080p` |
+| `--wait` | off | keep checking while the model is offline |
+| `--poll SEC` | `60` | seconds between offline checks (minimum 5) |
+| `--segment-minutes N` | off | start a new file every N minutes |
+| `--max-minutes N` | off | stop the run after N minutes |
+| `--mp4 / --no-mp4` | `--mp4` | remux the `.ts` when a file finishes |
+| `--delete-ts` | off | delete the `.ts` after a successful remux |
+| `--timeout SEC` | `15` | HTTP timeout |
+| `--connections N` | `6` | parallel segment downloads, capped at 32 |
+| `--ffmpeg PATH` | PATH lookup | binary used for the remux |
+
+Exit codes: `0` done, `1` error, `2` bad usage, `3` offline, `4` advert/preview.
+
+## How it records
+
+1. The username becomes a model id through the public
+   `/api/front/users/user-ids` endpoint, and the model list gives the live
+   status. No account, login or cookie is used.
+2. The HLS master playlist is built from the model id, the variant matching
+   `--quality` is chosen, and the media playlist is checked. Mouflon-obfuscated
+   playlists are decoded with the public key list. A VOD, `ENDLIST`, or
+   `MOUFLON-ADVERT` playlist is refused, so an advert is never saved.
+3. Segments are downloaded by a **bounded pool**: one semaphore, `--connections`
+   permits (default 6). It is a cap, not a flood. The HTTP client reuses
+   connections (keep-alive / HTTP/2).
+4. Each segment is appended to a temporary file as soon as its turn in the
+   sequence comes. Fragmented MP4 streams start with their init segment. Only a
+   few segments sit in memory; the file grows on disk. The playlist is
+   refreshed every half target duration, so a long show uses flat memory.
+5. `Ctrl+C`, the stop file, `--max-minutes`, or an `ENDLIST` ends the run. The
+   recording is then remuxed with `ffmpeg -c copy` when MP4 output is enabled.
+
+If the same room keeps serving an advert, the recorder refuses it each time.
+`--wait` keeps checking, but it will not record an advert. Rooms that only
+stream over WebRTC/MMP (no live HLS) cannot be recorded by this tool.
+
+Encrypted HLS (`AES-128`) is refused; this recorder does not decrypt.
+
+## Desktop window
+
+```bash
+target/release/stripchat-ui.exe
+```
+
+On Windows you can double-click `start_gui.bat`. The window has one screen:
+
+- The add field sits at the top. Enter a model name or profile URL and press
+  **Add**.
+- The list shows status, auto record, recording time, total size and last file.
+  Select a model, then Record now, Stop, toggle auto record, open its folder,
+  open **Settings** or remove it. **Settings** shows quality, maximum duration,
+  save folder, totals and recent live/offline changes for that model. **< Back**
+  returns to the list.
+
+The gear in the header opens **Settings**. It holds the save folder with
+**Browse** and **Open**, the quality, the check interval, the maximum recording
+length, the split interval, Remux to MP4, Keep `.ts` and Stop when offline.
+**Max recording** stops the run after that time and turns auto record off, so
+it does not start again; 0 means no limit. **Split every** starts a new file
+after that time; 0 keeps one file. Click **Apply** to save. A theme switch
+in the header toggles light and dark; the choice is saved in `.ui/gui.json` and
+restored on the next start. The activity panel can be hidden and stays hidden.
+**Start monitoring** checks the followed models every interval in Settings;
+auto record starts a recording when a model is live and stops it when the model
+goes offline. Add at least one model before starting. Settings, models, live
+history and jobs are saved in `.ui/`.
+
+Future work for a public GitHub repository is listed in [TODO.md](TODO.md).
+
+Each job is a separate recorder process. Its log and stop file live in `.ui/`.
+Closing the window stops the active recorders and waits up to 20 seconds, so
+each one finishes its file. Stop finishes the current file too. Only one window
+runs at a time (`.ui/gui.lock`).
+
+A recorder writes `<model>_<date>_<time>.part` and renames or remuxes it when it
+ends. If the app or the recorder is killed, the file stays `.part`. The window
+looks for old `.part` files every minute and converts them to MP4 with ffmpeg
+(or renames them to `.ts` when ffmpeg fails), so they open in a player.
+
+Settings are also reachable while a recording runs; they apply to new
+recordings.
+
+A followed model with auto record on is started again after a short cooldown,
+also after a failed start such as an advert loop. A run stopped by **Max
+recording** is the exception: auto record turns off.
+
+## Legal
+
+This is a personal-use tool. Record only streams you have the right to record,
+follow Stripchat's terms and the performers' rights, and follow the law where
+you live. Do not redistribute recordings without permission.
