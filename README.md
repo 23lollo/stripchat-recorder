@@ -1,5 +1,7 @@
 # Stripchat Recorder (Rust)
 
+[github.com/23lollo/stripchat-recorder](https://github.com/23lollo/stripchat-recorder)
+
 A live stream recorder for Stripchat, rewritten in Rust. Two programs share one
 core:
 
@@ -115,7 +117,7 @@ auto record starts a recording when a model is live and stops it when the model
 goes offline. Add at least one model before starting. Settings, models, live
 history and jobs are saved in `.ui/`.
 
-Future work for a public GitHub repository is listed in [TODO.md](TODO.md).
+Future work is listed in [TODO.md](TODO.md).
 
 Each job is a separate recorder process. Its log and stop file live in `.ui/`.
 Closing the window stops the active recorders and waits up to 20 seconds, so
@@ -139,3 +141,7 @@ recording** is the exception: auto record turns off.
 This is a personal-use tool. Record only streams you have the right to record,
 follow Stripchat's terms and the performers' rights, and follow the law where
 you live. Do not redistribute recordings without permission.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
