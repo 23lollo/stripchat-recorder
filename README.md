@@ -117,8 +117,6 @@ auto record starts a recording when a model is live and stops it when the model
 goes offline. Add at least one model before starting. Settings, models, live
 history and jobs are saved in `.ui/`.
 
-Future work is listed in [TODO.md](TODO.md).
-
 Each job is a separate recorder process. Its log and stop file live in `.ui/`.
 Closing the window stops the active recorders and waits up to 20 seconds, so
 each one finishes its file. Stop finishes the current file too. Only one window
@@ -135,6 +133,11 @@ recordings.
 A followed model with auto record on is started again after a short cooldown,
 also after a failed start such as an advert loop. A run stopped by **Max
 recording** is the exception: auto record turns off.
+
+## Roadmap
+
+The next steps are in [TODO.md](TODO.md). To report a bug or ask for a feature,
+open an [issue](https://github.com/23lollo/stripchat-recorder/issues).
 
 ## Legal
 
