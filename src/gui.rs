@@ -270,6 +270,7 @@ struct SettingsDraft {
     quality: String,
     poll: u64,
     max_minutes: f64,
+    keep_free_gb: f64,
     segment: f64,
     mp4: bool,
     keep_ts: bool,
@@ -313,6 +314,8 @@ struct Prefs {
     segment: Option<f64>,
     #[serde(rename = "maxMinutes", alias = "max_minutes")]
     max_minutes: Option<f64>,
+    #[serde(rename = "keepFree", alias = "keep_free")]
+    keep_free: Option<f64>,
     monitoring: Option<bool>,
     #[serde(rename = "stopOffline", alias = "stop_offline")]
     stop_offline: Option<bool>,
@@ -427,10 +430,8 @@ struct RecorderApp {
     window_fitted: bool,
     watches: Vec<Watch>,
     selected_watch: Option<String>,
-    settings_open: bool,
-    settings_draft: Option<SettingsDraft>,
-    watch_settings: Option<String>,
-    watch_draft: Option<WatchDraft>,
+    settings: Option<SettingsDraft>,
+    watch_settings: Option<(String, WatchDraft)>,
     part_rx: Option<Receiver<String>>,
     parts_again: bool,
     parts_at: Option<Instant>,
@@ -450,6 +451,7 @@ struct RecorderApp {
     poll: u64,
     segment: f64,
     max_minutes: f64,
+    keep_free_gb: f64,
     ffmpeg_ready: bool,
     error: String,
     totals_at: Option<Instant>,
@@ -472,10 +474,8 @@ impl RecorderApp {
             window_fitted: false,
             watches: Vec::new(),
             selected_watch: None,
-            settings_open: false,
-            settings_draft: None,
+            settings: None,
             watch_settings: None,
-            watch_draft: None,
             part_rx: None,
             parts_again: false,
             parts_at: None,
@@ -495,6 +495,7 @@ impl RecorderApp {
             poll: 60,
             segment: 0.0,
             max_minutes: 0.0,
+            keep_free_gb: 5.0,
             ffmpeg_ready: false,
             error: String::new(),
             totals_at: None,
@@ -523,6 +524,7 @@ impl RecorderApp {
             quality: self.quality.clone(),
             poll: self.poll,
             max_minutes: self.max_minutes,
+            keep_free_gb: self.keep_free_gb,
             segment: self.segment,
             mp4: self.mp4,
             keep_ts: self.keep_ts,
@@ -571,36 +573,27 @@ impl RecorderApp {
         );
     }
 
-    /// Give the recorders a moment to finish their file before the window goes.
+    /// Give the recorders and the `.part` recovery a moment to finish.
     fn handle_close(&mut self, ctx: &egui::Context) {
-        let running = self.jobs.iter().filter(|job| job.alive()).count();
-        if self.closing_at.is_none() {
-            if !ctx.input(|input| input.viewport().close_requested()) {
-                return;
+        let busy = self.jobs.iter().any(|job| job.alive()) || self.part_rx.is_some();
+        if let Some(at) = self.closing_at {
+            if !busy || at.elapsed() > Duration::from_secs(20) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
-            if running == 0 {
-                return;
-            }
-            self.closing_at = Some(Instant::now());
-            for job in self.jobs.iter().filter(|job| job.alive()) {
-                let _ = fs::write(&job.stop_path, "stop");
-            }
-            self.event(
-                EventLevel::Info,
-                "Closing: finishing the active recordings.",
-            );
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
-        let Some(at) = self.closing_at else {
+        if !ctx.input(|input| input.viewport().close_requested()) || !busy {
             return;
-        };
-        if running == 0 || at.elapsed() > Duration::from_secs(20) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.request_repaint_after(Duration::from_millis(200));
         }
+        self.closing_at = Some(Instant::now());
+        for job in self.jobs.iter().filter(|job| job.alive()) {
+            let _ = fs::write(&job.stop_path, "stop");
+        }
+        self.event(EventLevel::Info, "Closing: finishing the files in use.");
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
     }
 
     fn event(&mut self, level: EventLevel, text: impl Into<String>) {
@@ -733,10 +726,11 @@ impl RecorderApp {
                     .on_hover_text("Open settings")
                     .clicked()
                 {
-                    self.settings_open = true;
-                    self.settings_draft = None;
+                    if self.settings.is_none() {
+                        let draft = self.fresh_settings();
+                        self.settings = Some(draft);
+                    }
                     self.watch_settings = None;
-                    self.watch_draft = None;
                 }
             });
         });
@@ -744,23 +738,14 @@ impl RecorderApp {
     }
 
     fn global_settings(&mut self, ui: &mut egui::Ui) {
+        let Some(mut draft) = self.settings.take() else {
+            return;
+        };
         let pal = self.palette();
         let mut close = false;
         let mut apply = false;
         let mut browse = false;
         let mut open_folder_clicked = false;
-        let draft = self
-            .settings_draft
-            .clone()
-            .unwrap_or_else(|| self.fresh_settings());
-        let mut out = draft.out;
-        let mut quality = draft.quality;
-        let mut poll = draft.poll;
-        let mut max_minutes = draft.max_minutes;
-        let mut segment = draft.segment;
-        let mut mp4 = draft.mp4;
-        let mut keep_ts = draft.keep_ts;
-        let mut stop_offline = draft.stop_offline;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui
@@ -797,7 +782,7 @@ impl RecorderApp {
                         ui.label("Save to");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut out)
+                                egui::TextEdit::singleline(&mut draft.out)
                                     .desired_width(300.0)
                                     .hint_text("recordings"),
                             );
@@ -812,11 +797,11 @@ impl RecorderApp {
 
                         ui.label("Quality");
                         egui::ComboBox::from_id_salt("global_quality")
-                            .selected_text(quality.as_str())
+                            .selected_text(draft.quality.as_str())
                             .show_ui(ui, |ui| {
                                 for option in QUALITIES {
                                     ui.selectable_value(
-                                        &mut quality,
+                                        &mut draft.quality,
                                         option.to_string(),
                                         option,
                                     );
@@ -827,7 +812,7 @@ impl RecorderApp {
                         ui.label("Check every");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::DragValue::new(&mut poll).range(15..=900),
+                                egui::DragValue::new(&mut draft.poll).range(15..=900),
                             );
                             ui.label("s");
                         });
@@ -848,7 +833,7 @@ impl RecorderApp {
                         ui.label("Max recording");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::DragValue::new(&mut max_minutes)
+                                egui::DragValue::new(&mut draft.max_minutes)
                                     .range(0.0..=100000.0)
                                     .suffix(" min"),
                             );
@@ -861,7 +846,7 @@ impl RecorderApp {
                         ui.label("Split every");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::DragValue::new(&mut segment)
+                                egui::DragValue::new(&mut draft.segment)
                                     .range(0.0..=1440.0)
                                     .suffix(" min"),
                             );
@@ -869,6 +854,20 @@ impl RecorderApp {
                                 .on_hover_text(
                                     "Start a new file after this time, so you can delete a bad part.",
                                 );
+                        });
+                        ui.end_row();
+
+                        ui.label("Keep free");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut draft.keep_free_gb)
+                                    .range(0.0..=1000.0)
+                                    .suffix(" GB")
+                                    .max_decimals(1),
+                            );
+                            ui.label("0 = off").on_hover_text(
+                                "Stop the recordings when the disk is this full.",
+                            );
                         });
                         ui.end_row();
                     });
@@ -885,11 +884,11 @@ impl RecorderApp {
                         .strong()
                         .color(pal.muted),
                 );
-                ui.checkbox(&mut mp4, "Remux to MP4")
+                ui.checkbox(&mut draft.mp4, "Remux to MP4")
                     .on_hover_text("Convert the recording to MP4 when a file finishes.");
-                ui.checkbox(&mut keep_ts, "Keep .ts files")
+                ui.checkbox(&mut draft.keep_ts, "Keep .ts files")
                     .on_hover_text("Keep the TS segments next to the MP4.");
-                ui.checkbox(&mut stop_offline, "Stop when offline")
+                ui.checkbox(&mut draft.stop_offline, "Stop when offline")
                     .on_hover_text("Stop a recording when its model goes offline.");
                 ui.add_space(8.0);
                 ui.label(
@@ -917,16 +916,16 @@ impl RecorderApp {
 
         if browse {
             let mut dialog = rfd::FileDialog::new();
-            let current = PathBuf::from(&out);
+            let current = PathBuf::from(&draft.out);
             if current.is_dir() {
                 dialog = dialog.set_directory(&current);
             }
             if let Some(folder) = dialog.pick_folder() {
-                out = folder.to_string_lossy().into_owned();
+                draft.out = folder.to_string_lossy().into_owned();
             }
         }
         if open_folder_clicked {
-            let path = PathBuf::from(&out);
+            let path = PathBuf::from(&draft.out);
             let path = if path.is_absolute() {
                 path
             } else {
@@ -935,18 +934,20 @@ impl RecorderApp {
             open_folder(&path);
         }
         if apply {
-            let out_changed = out != self.out;
-            self.out = out.clone();
-            self.quality = quality.clone();
-            self.poll = poll.clamp(15, 900);
-            self.max_minutes = max_minutes.max(0.0);
-            self.segment = segment.max(0.0);
-            self.mp4 = mp4;
-            self.keep_ts = keep_ts;
-            self.stop_offline = stop_offline;
-            poll = self.poll;
-            max_minutes = self.max_minutes;
-            segment = self.segment;
+            let out_changed = draft.out != self.out;
+            self.out = draft.out.clone();
+            self.quality = draft.quality.clone();
+            self.poll = draft.poll.clamp(15, 900);
+            self.max_minutes = draft.max_minutes.max(0.0);
+            self.keep_free_gb = draft.keep_free_gb.max(0.0);
+            self.segment = draft.segment.max(0.0);
+            self.mp4 = draft.mp4;
+            self.keep_ts = draft.keep_ts;
+            self.stop_offline = draft.stop_offline;
+            draft.poll = self.poll;
+            draft.max_minutes = self.max_minutes;
+            draft.keep_free_gb = self.keep_free_gb;
+            draft.segment = self.segment;
             if out_changed {
                 self.refresh_totals();
             }
@@ -954,19 +955,9 @@ impl RecorderApp {
             self.event(EventLevel::Info, "Settings saved.");
         }
         if close {
-            self.settings_open = false;
-            self.settings_draft = None;
+            self.settings = None;
         } else {
-            self.settings_draft = Some(SettingsDraft {
-                out,
-                quality,
-                poll,
-                max_minutes,
-                segment,
-                mp4,
-                keep_ts,
-                stop_offline,
-            });
+            self.settings = Some(draft);
         }
     }
 
@@ -1189,8 +1180,8 @@ impl RecorderApp {
                     .clicked()
                 {
                     if let Some(watch) = &selected {
-                        self.watch_settings = Some(watch.username.clone());
-                        self.watch_draft = Some(WatchDraft::new(watch, self.max_minutes));
+                        let draft = WatchDraft::new(watch, self.max_minutes);
+                        self.watch_settings = Some((watch.username.clone(), draft));
                     }
                 }
                 if ui
@@ -1240,18 +1231,13 @@ impl RecorderApp {
     }
 
     fn watch_settings_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(username) = self.watch_settings.clone() else {
+        let Some((username, mut draft)) = self.watch_settings.take() else {
             return;
         };
         let Some(watch) = self.watch_by_key(&username).cloned() else {
             self.watch_settings = None;
-            self.watch_draft = None;
             return;
         };
-        let mut draft = self
-            .watch_draft
-            .clone()
-            .unwrap_or_else(|| WatchDraft::new(&watch, self.max_minutes));
         let pal = self.palette();
         let mut back = false;
         ui.add_space(4.0);
@@ -1283,9 +1269,8 @@ impl RecorderApp {
             });
         if back {
             self.watch_settings = None;
-            self.watch_draft = None;
         } else {
-            self.watch_draft = Some(draft);
+            self.watch_settings = Some((username, draft));
         }
     }
 
@@ -1422,6 +1407,9 @@ impl RecorderApp {
                 EventLevel::Info,
                 format!("{}: model settings saved.", watch.username),
             );
+            if let Some(saved) = self.watch_by_key(&watch.username).cloned() {
+                *draft = WatchDraft::new(&saved, global_max);
+            }
         }
 
         let totals = self
@@ -1546,11 +1534,10 @@ impl RecorderApp {
             .retain(|watch| !watch.username.eq_ignore_ascii_case(username));
         if self
             .watch_settings
-            .as_deref()
-            .is_some_and(|open| open.eq_ignore_ascii_case(username))
+            .as_ref()
+            .is_some_and(|(open, _)| open.eq_ignore_ascii_case(username))
         {
             self.watch_settings = None;
-            self.watch_draft = None;
         }
         self.selected_watch = self.watches.first().map(|watch| watch.username.clone());
         self.save_watches();
@@ -1653,6 +1640,17 @@ impl RecorderApp {
         if let Err(err) = fs::create_dir_all(&out) {
             self.error = format!("cannot create {}: {err}", out.display());
             return false;
+        }
+        if self.keep_free_gb > 0.0 {
+            let need = (self.keep_free_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            if free_space(&out).is_some_and(|free| free < need) {
+                self.error = format!(
+                    "less than {} free in {} - recording not started",
+                    human_size(need),
+                    out.display()
+                );
+                return false;
+            }
         }
         let cli = cli_exe();
         if !cli.is_file() {
@@ -2101,6 +2099,7 @@ impl RecorderApp {
             self.save_jobs();
         }
 
+        self.guard_disk();
         self.poll_watches();
         self.drain_part_recovery();
 
@@ -2119,6 +2118,45 @@ impl RecorderApp {
             self.refresh_totals();
             self.totals_at = Some(Instant::now());
         }
+    }
+
+    /// Stop the active recordings before the disk fills up.
+    fn guard_disk(&mut self) {
+        if self.keep_free_gb <= 0.0
+            || !self
+                .jobs
+                .iter()
+                .any(|job| job.status.active() && job.status != Status::Stopping)
+        {
+            return;
+        }
+        let Some(free) = free_space(&self.out_path()) else {
+            return;
+        };
+        let need = (self.keep_free_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        if free >= need {
+            return;
+        }
+        let ids: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|job| job.status.active() && job.status != Status::Stopping)
+            .map(|job| job.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.stop_job(&id);
+        }
+        self.event(
+            EventLevel::Warn,
+            format!(
+                "Low disk space: {} free, recordings stopped (keep {} free).",
+                human_size(free),
+                human_size(need)
+            ),
+        );
     }
 
     /// Convert `.part` files left by a crashed or killed recorder.
@@ -2219,6 +2257,7 @@ impl RecorderApp {
         self.poll = prefs.poll.unwrap_or(self.poll).clamp(15, 900);
         self.segment = prefs.segment.unwrap_or(self.segment).max(0.0);
         self.max_minutes = prefs.max_minutes.unwrap_or(self.max_minutes).max(0.0);
+        self.keep_free_gb = prefs.keep_free.unwrap_or(self.keep_free_gb).max(0.0);
         self.stop_offline = prefs.stop_offline.unwrap_or(true);
         self.monitoring = prefs.monitoring.unwrap_or(true);
         self.dark = prefs.dark.unwrap_or(false);
@@ -2235,6 +2274,7 @@ impl RecorderApp {
             poll: Some(self.poll),
             segment: Some(self.segment),
             max_minutes: Some(self.max_minutes),
+            keep_free: Some(self.keep_free_gb),
             monitoring: Some(self.monitoring),
             stop_offline: Some(self.stop_offline),
             dark: Some(self.dark),
@@ -2575,7 +2615,7 @@ impl eframe::App for RecorderApp {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.settings_open {
+            if self.settings.is_some() {
                 self.global_settings(ui);
             } else if self.watch_settings.is_some() {
                 self.watch_settings_panel(ui);
@@ -2872,13 +2912,15 @@ fn finish_part(path: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-    if size == 0 {
-        let _ = fs::remove_file(path);
-        return format!("{name}: empty file removed");
-    }
     if !file_is_idle(path) {
         return format!("{name}: still being written, left alone");
+    }
+    let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if size == 0 {
+        return match fs::remove_file(path) {
+            Ok(()) => format!("{name}: empty file removed"),
+            Err(_) => format!("{name}: empty file, still in use"),
+        };
     }
     let container = if part_is_ts(path) { "ts" } else { "mp4" };
     let target = path.with_extension(container);
@@ -2897,6 +2939,35 @@ fn finish_part(path: &Path) -> String {
         Ok(()) => format!("{name}: recovered as {}", file_label(&target)),
         Err(err) => format!("{name}: could not recover the file ({err})"),
     }
+}
+
+/// Free bytes on the volume that holds the folder, or `None` when unknown.
+#[cfg(windows)]
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_bytes: *mut u64,
+            total_bytes: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free)
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(path: &Path) -> Option<u64> {
+    let output = Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb * 1024)
 }
 
 fn file_label(path: &Path) -> String {
