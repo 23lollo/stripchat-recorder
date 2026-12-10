@@ -866,7 +866,7 @@ impl RecorderApp {
                                     .max_decimals(1),
                             );
                             ui.label("0 = off").on_hover_text(
-                                "Stop the recordings when the disk is this full.",
+                                "Stop the recordings when the disk of their folder is this full.",
                             );
                         });
                         ui.end_row();
@@ -2120,43 +2120,47 @@ impl RecorderApp {
         }
     }
 
-    /// Stop the active recordings before the disk fills up.
+    /// Stop the recordings whose disk is below the Keep free limit.
     fn guard_disk(&mut self) {
-        if self.keep_free_gb <= 0.0
-            || !self
-                .jobs
-                .iter()
-                .any(|job| job.status.active() && job.status != Status::Stopping)
-        {
+        if self.keep_free_gb <= 0.0 {
             return;
         }
-        let Some(free) = free_space(&self.out_path()) else {
-            return;
-        };
         let need = (self.keep_free_gb * 1024.0 * 1024.0 * 1024.0) as u64;
-        if free >= need {
-            return;
+        let mut free: HashMap<PathBuf, Option<u64>> = HashMap::new();
+        let mut low: HashMap<PathBuf, (u64, Vec<String>)> = HashMap::new();
+        for job in &self.jobs {
+            if !job.status.active() || job.status == Status::Stopping {
+                continue;
+            }
+            let space = *free
+                .entry(job.out.clone())
+                .or_insert_with(|| free_space(&job.out));
+            if let Some(bytes) = space.filter(|bytes| *bytes < need) {
+                low.entry(job.out.clone())
+                    .or_insert((bytes, Vec::new()))
+                    .1
+                    .push(job.id.clone());
+            }
         }
-        let ids: Vec<String> = self
-            .jobs
-            .iter()
-            .filter(|job| job.status.active() && job.status != Status::Stopping)
-            .map(|job| job.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return;
+        for (folder, (bytes, ids)) in low {
+            for id in &ids {
+                self.stop_job(id);
+            }
+            self.event(
+                EventLevel::Warn,
+                format!(
+                    "Low disk space in {}: {} free, {} stopped (keep {} free).",
+                    folder.display(),
+                    human_size(bytes),
+                    if ids.len() == 1 {
+                        "1 recording".to_string()
+                    } else {
+                        format!("{} recordings", ids.len())
+                    },
+                    human_size(need)
+                ),
+            );
         }
-        for id in ids {
-            self.stop_job(&id);
-        }
-        self.event(
-            EventLevel::Warn,
-            format!(
-                "Low disk space: {} free, recordings stopped (keep {} free).",
-                human_size(free),
-                human_size(need)
-            ),
-        );
     }
 
     /// Convert `.part` files left by a crashed or killed recorder.
