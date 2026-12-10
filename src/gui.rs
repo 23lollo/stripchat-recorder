@@ -257,7 +257,7 @@ impl Job {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct LibraryEntry {
     path: String,
     model: String,
@@ -274,8 +274,7 @@ struct ThumbJob {
 
 struct Thumb {
     key: String,
-    size: [usize; 2],
-    rgba: Vec<u8>,
+    image: Option<([usize; 2], Vec<u8>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -564,17 +563,9 @@ impl RecorderApp {
         let (thumb_done, thumb_rx) = mpsc::channel::<Thumb>();
         std::thread::spawn(move || {
             while let Ok(job) = thumb_jobs.recv() {
-                let thumb = match make_thumb(&job.video) {
-                    Some((rgba, size)) => Thumb {
-                        key: job.key,
-                        size,
-                        rgba,
-                    },
-                    None => Thumb {
-                        key: job.key,
-                        size: [0, 0],
-                        rgba: Vec::new(),
-                    },
+                let thumb = Thumb {
+                    key: job.key,
+                    image: make_thumb(&job.video),
                 };
                 if thumb_done.send(thumb).is_err() {
                     break;
@@ -2460,14 +2451,13 @@ impl RecorderApp {
         }
     }
 
+    /// Top-level folders to scan, without one nested in another.
     fn library_folders(&self) -> Vec<PathBuf> {
         let mut folders = vec![self.out_path()];
         for watch in &self.watches {
             folders.push(self.watch_base(watch));
         }
-        folders.sort();
-        folders.dedup();
-        folders
+        scan_roots(folders)
     }
 
     /// Scan the folders in the background. Only reads names and sizes.
@@ -2475,6 +2465,7 @@ impl RecorderApp {
         if self.library_scan.is_some() {
             return;
         }
+        self.library_scanned_at = Some(Instant::now());
         let folders = self.library_folders();
         let (tx, rx) = mpsc::channel();
         self.library_scan = Some(rx);
@@ -2483,19 +2474,10 @@ impl RecorderApp {
             for folder in &folders {
                 collect_recordings(folder, 0, &mut files);
             }
-            let mut seen = HashSet::new();
             let mut entries: Vec<LibraryEntry> = files
                 .into_iter()
-                .filter_map(|(path, modified, bytes)| {
-                    if !seen.insert(path.clone()) {
-                        return None;
-                    }
-                    let modified_ms = modified
-                        .duration_since(UNIX_EPOCH)
-                        .map(|since| since.as_millis() as u64)
-                        .unwrap_or(0);
-                    Some(library_entry(path, bytes, modified_ms))
-                })
+                .filter(|(path, _, _)| !is_ts_twin(path))
+                .map(|(path, modified, bytes)| library_entry(path, bytes, since_ms(modified)))
                 .collect();
             entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
             let _ = tx.send(entries);
@@ -2539,28 +2521,42 @@ impl RecorderApp {
                 Err(_) => break,
             };
             self.thumb_pending.remove(&thumb.key);
-            if thumb.rgba.is_empty() {
-                self.thumb_failed.insert(thumb.key);
-                continue;
+            match thumb.image {
+                Some((size, rgba)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                    let texture =
+                        ctx.load_texture(thumb.key.clone(), image, egui::TextureOptions::LINEAR);
+                    self.thumbs.insert(thumb.key, texture);
+                }
+                None => {
+                    self.thumb_failed.insert(thumb.key);
+                }
             }
-            let image = egui::ColorImage::from_rgba_unmultiplied(thumb.size, &thumb.rgba);
-            let texture =
-                ctx.load_texture(thumb.key.clone(), image, egui::TextureOptions::LINEAR);
-            self.thumbs.insert(thumb.key, texture);
         }
     }
 
     fn library_view(&mut self, ui: &mut egui::Ui) {
-        if self.library_scan.is_none()
-            && self
-                .library_scanned_at
-                .map(|at| at.elapsed() > Duration::from_secs(120))
-                .unwrap_or(true)
+        if self
+            .library_scanned_at
+            .map_or(true, |at| at.elapsed() > Duration::from_secs(120))
         {
-            self.library_scanned_at = Some(Instant::now());
             self.library_scan();
         }
         let pal = self.palette();
+        let query = self.library_query.trim().to_lowercase();
+        let matched = if query.is_empty() {
+            self.library.len()
+        } else {
+            self.library
+                .iter()
+                .filter(|entry| library_matches(entry, &query))
+                .count()
+        };
+        let count = if query.is_empty() {
+            format!("{} files", self.library.len())
+        } else {
+            format!("{matched} of {} files", self.library.len())
+        };
         let mut back = false;
         let mut refresh = false;
         ui.add_space(4.0);
@@ -2582,11 +2578,7 @@ impl RecorderApp {
                 refresh = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} files", self.library.len()))
-                        .small()
-                        .color(pal.muted),
-                );
+                ui.label(RichText::new(count).small().color(pal.muted));
             });
         });
         ui.separator();
@@ -2602,7 +2594,17 @@ impl RecorderApp {
             }
         });
         ui.add_space(4.0);
-        let query = self.library_query.trim().to_lowercase();
+        if !query.is_empty() && matched == 0 {
+            ui.label(
+                RichText::new(format!("No files match \"{}\".", self.library_query.trim()))
+                    .color(pal.muted),
+            );
+        } else if self.library.is_empty() && self.library_scan.is_none() {
+            ui.label(
+                RichText::new("No files yet. Start a recording, then press Refresh.")
+                    .color(pal.muted),
+            );
+        }
         let library = &self.library;
         let thumbs = &self.thumbs;
         let pending = &self.thumb_pending;
@@ -2623,7 +2625,7 @@ impl RecorderApp {
                         break;
                     }
                     shown += 1;
-                    let key = library_key(entry);
+                    let key = format!("{}#{}", entry.path, entry.modified_ms);
                     ui.horizontal(|ui| {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(128.0, 72.0), egui::Sense::hover());
@@ -2657,7 +2659,7 @@ impl RecorderApp {
                                 entry.model.as_str()
                             };
                             let duration = if entry.duration_ms > 0 {
-                                human_time(entry.duration_ms / 1000)
+                                fmt_duration_ms(entry.duration_ms)
                             } else {
                                 "-".to_string()
                             };
@@ -2667,7 +2669,7 @@ impl RecorderApp {
                                     "{} · {} · {}",
                                     model,
                                     duration,
-                                    size_label(entry.bytes)
+                                    human_size(entry.bytes)
                                 ))
                                 .small()
                                 .color(pal.muted),
@@ -2709,17 +2711,10 @@ impl RecorderApp {
                     .color(pal.muted),
             );
         }
-        if self.library.is_empty() && self.library_scan.is_none() {
-            ui.label(
-                RichText::new("No files yet. Start a recording, then press Refresh.")
-                    .color(pal.muted),
-            );
-        }
         if back {
             self.library_open = false;
         }
-        if refresh && self.library_scan.is_none() {
-            self.library_scanned_at = Some(Instant::now());
+        if refresh {
             self.library_scan();
         }
     }
@@ -3563,7 +3558,7 @@ fn other_instance(lock: &Path) -> Option<u32> {
 }
 
 /// Grab one frame with ffmpeg as raw RGBA. Runs in its own thread.
-fn make_thumb(video: &Path) -> Option<(Vec<u8>, [usize; 2])> {
+fn make_thumb(video: &Path) -> Option<([usize; 2], Vec<u8>)> {
     const WIDTH: usize = 128;
     const HEIGHT: usize = 72;
     let mut command = Command::new("ffmpeg");
@@ -3587,7 +3582,19 @@ fn make_thumb(video: &Path) -> Option<(Vec<u8>, [usize; 2])> {
     if output.stdout.len() != WIDTH * HEIGHT * 4 {
         return None;
     }
-    Some((output.stdout, [WIDTH, HEIGHT]))
+    Some(([WIDTH, HEIGHT], output.stdout))
+}
+
+/// Keep only the outermost folders, so a file is never scanned twice.
+fn scan_roots(mut folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    folders.sort_by_key(|path| path.components().count());
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for folder in folders {
+        if !roots.iter().any(|root| folder.starts_with(root)) {
+            roots.push(folder);
+        }
+    }
+    roots
 }
 
 fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
@@ -3600,10 +3607,24 @@ fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
         .and_then(|parent| parent.file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let duration_ms = file_start_ms(&path)
+    let estimate = file_start_ms(&path)
         .filter(|start| modified_ms > *start)
         .map(|start| modified_ms - start)
         .unwrap_or(0);
+    let is_mp4 = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["mp4", "m4v", "mov"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        });
+    let duration_ms = if is_mp4 {
+        mp4_duration_ms(&path)
+    } else {
+        None
+    }
+    .unwrap_or(estimate);
     LibraryEntry {
         path: path.to_string_lossy().into_owned(),
         model,
@@ -3614,21 +3635,83 @@ fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
     }
 }
 
+/// A `.ts` that still has its `.mp4` twin is the same recording.
+fn is_ts_twin(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+        && path.with_extension("mp4").is_file()
+}
+
+/// Length in milliseconds from the `mvhd` box of an MP4/MOV file.
+fn mp4_duration_ms(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut offset = 0u64;
+    let mut head = [0u8; 16];
+    while offset + 8 <= len {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut head[..8]).ok()?;
+        let mut size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+        let kind = [head[4], head[5], head[6], head[7]];
+        let mut header = 8u64;
+        if size == 1 {
+            file.read_exact(&mut head[8..16]).ok()?;
+            size = u64::from_be_bytes(head[8..16].try_into().ok()?);
+            header = 16;
+        } else if size == 0 {
+            size = len - offset;
+        }
+        if size < header {
+            return None;
+        }
+        if kind == *b"moov" {
+            let body = usize::try_from(size - header).ok()?;
+            if body > 16 * 1024 * 1024 {
+                return None;
+            }
+            let mut data = vec![0u8; body];
+            file.read_exact(&mut data).ok()?;
+            return mvhd_duration_ms(&data);
+        }
+        offset = offset.checked_add(size)?;
+    }
+    None
+}
+
+fn mvhd_duration_ms(moov: &[u8]) -> Option<u64> {
+    let mut offset = 0usize;
+    while offset + 8 <= moov.len() {
+        let size = u32::from_be_bytes(moov[offset..offset + 4].try_into().ok()?) as usize;
+        let kind = &moov[offset + 4..offset + 8];
+        if size < 8 || offset + size > moov.len() {
+            return None;
+        }
+        if kind == b"mvhd" {
+            let body = &moov[offset + 8..offset + size];
+            let (timescale, duration) = if *body.first()? == 1 {
+                (
+                    u32::from_be_bytes(body.get(20..24)?.try_into().ok()?) as u64,
+                    u64::from_be_bytes(body.get(24..32)?.try_into().ok()?),
+                )
+            } else {
+                (
+                    u32::from_be_bytes(body.get(12..16)?.try_into().ok()?) as u64,
+                    u32::from_be_bytes(body.get(16..20)?.try_into().ok()?) as u64,
+                )
+            };
+            if timescale == 0 || duration == 0 {
+                return None;
+            }
+            return Some(duration.saturating_mul(1000) / timescale);
+        }
+        offset += size;
+    }
+    None
+}
+
 fn library_matches(entry: &LibraryEntry, query: &str) -> bool {
     entry.model.to_lowercase().contains(query) || entry.name.to_lowercase().contains(query)
-}
-
-fn library_key(entry: &LibraryEntry) -> String {
-    format!("{}#{}", entry.path, entry.modified_ms)
-}
-
-fn size_label(bytes: u64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
-    } else {
-        format!("{:.0} MB", mb)
-    }
 }
 
 fn open_folder(path: &Path) {
@@ -3677,12 +3760,10 @@ fn scan_totals(dir: &Path, depth: usize, totals: &mut ModelTotals) {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0);
+        if is_ts_twin(&path) {
+            continue;
+        }
+        let mtime = meta.modified().map(since_ms).unwrap_or(0);
         totals.bytes = totals.bytes.saturating_add(meta.len());
         totals.files += 1;
         if mtime >= totals.last_ms {
@@ -3691,11 +3772,9 @@ fn scan_totals(dir: &Path, depth: usize, totals: &mut ModelTotals) {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
         }
-        if ext != "ts" {
-            if let Some(start) = file_start_ms(&path) {
-                if mtime > start {
-                    totals.seconds = totals.seconds.saturating_add((mtime - start) / 1000);
-                }
+        if let Some(start) = file_start_ms(&path) {
+            if mtime > start {
+                totals.seconds = totals.seconds.saturating_add((mtime - start) / 1000);
             }
         }
     }
@@ -3826,11 +3905,14 @@ fn refresh_job_tail(job: &mut Job) {
         .unwrap_or(0);
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn since_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn now_ms() -> u64 {
+    since_ms(SystemTime::now())
 }
 
 fn fmt_duration_ms(ms: u64) -> String {
@@ -3928,7 +4010,7 @@ fn target_key(raw: &str) -> String {
 mod tests {
     use super::{
         file_start_ms, fmt_minutes, hit_max, human_time, is_newer, library_entry, library_matches,
-        minutes_arg, safe_name, target_key, Session,
+        minutes_arg, safe_name, scan_roots, target_key, Session,
     };
     use crate::record::MAX_MARKER;
     use chrono::TimeZone;
@@ -3948,6 +4030,47 @@ mod tests {
         assert_eq!(entry.model, "alice");
         assert_eq!(entry.name, "alice_20261210_100000_000.mp4");
         assert!(entry.duration_ms > 0);
+    }
+
+    #[test]
+    fn reads_the_duration_from_mvhd() {
+        let dir = std::env::temp_dir().join(format!("stripchat-mvhd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&24u32.to_be_bytes());
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(b"isom\0\0\0\0isommp42");
+        let mut body = vec![0u8; 100];
+        body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        body[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        bytes.extend_from_slice(&((8 + 8 + body.len()) as u32).to_be_bytes());
+        bytes.extend_from_slice(b"moov");
+        bytes.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        bytes.extend_from_slice(b"mvhd");
+        bytes.extend_from_slice(&body);
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, &bytes).expect("write mp4");
+        assert_eq!(super::mp4_duration_ms(&path), Some(5000));
+        let plain = dir.join("b.mp4");
+        std::fs::write(&plain, b"not an mp4").expect("write junk");
+        assert_eq!(super::mp4_duration_ms(&plain), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_the_outer_folders_for_the_library() {
+        let roots = scan_roots(vec![
+            std::path::PathBuf::from("recordings\\alice"),
+            std::path::PathBuf::from("recordings"),
+            std::path::PathBuf::from("D:\\media"),
+        ]);
+        assert_eq!(
+            roots,
+            vec![
+                std::path::PathBuf::from("recordings"),
+                std::path::PathBuf::from("D:\\media")
+            ]
+        );
     }
 
     #[test]

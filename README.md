@@ -142,8 +142,9 @@ folder, and prints a summary at the end. `--ffmpeg PATH` picks the binary, so
 
 **Library** lists the saved files with a preview frame, duration and size, and
 searches by model or file name. It reads finished files only, in the
-background, so recordings keep running. Duration is an estimate: from the time
-in the file name to the last change of the file.
+background, so recordings keep running. Duration comes from the MP4 file itself;
+for other files it is an estimate: from the time in the file name to the last
+change of the file. A `.ts` with its `.mp4` twin counts once.
 
 At startup the window asks GitHub for the latest release. When a newer one
 exists, a small banner shows **Open release** and **Dismiss**; a dismissed
