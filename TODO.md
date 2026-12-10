@@ -11,8 +11,9 @@ Release 3.0.0 is published. These items go into the next release.
   also on a model's own disk. Off by default, so it never stops a recording
   unless the user sets it.
 - Watchdog: a recorder that writes nothing for three minutes restarts, up to
-  twice, then auto record turns off. The restarted run gets the remaining
-  **Max recording** time, not a fresh limit.
+  twice, then auto record turns off. The restarted run counts the time already
+  recorded: the limit is measured from the start of the session, also when a
+  recorder ends on its own and starts again within five minutes.
 - Retention per model: **Keep files** (newest N) and **Delete older** (X days).
   Checked after each recording and every five minutes.
 
