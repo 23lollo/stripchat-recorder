@@ -10,8 +10,7 @@ core:
 
 The window follows a list of models and records them when they go live. No
 account, login or cookie is used.
-ffmpeg is used only to remux a finished recording into a faststart `.mp4`. The
-Python version is kept in `legacy-python/` for reference.
+ffmpeg is used only to remux a finished recording into a faststart `.mp4`.
 
 ## Build
 

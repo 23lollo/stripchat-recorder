@@ -1,6 +1,9 @@
 # Build output
 target/
 
+# Local only, not published
+legacy-python/
+
 # Private data: recordings, followed models, job logs, settings
 recordings/
 .ui/
