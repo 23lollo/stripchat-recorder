@@ -190,8 +190,7 @@ struct Job {
     id: String,
     target: String,
     quality: String,
-    max_minutes: f64,
-    origin_ms: u64,
+    session: Session,
     out: PathBuf,
     pid: u32,
     started_ms: u64,
@@ -286,6 +285,39 @@ struct SettingsDraft {
     mp4: bool,
     keep_ts: bool,
     stop_offline: bool,
+}
+
+/// One recording session: the Max recording limit and when it started. A
+/// session survives a watchdog restart, so the limit never starts again.
+#[derive(Clone, Copy)]
+struct Session {
+    limit: f64,
+    origin_ms: u64,
+}
+
+impl Session {
+    fn new(limit: f64, origin_ms: u64) -> Self {
+        Self { limit, origin_ms }
+    }
+
+    /// 0 means no limit.
+    fn limited(&self) -> bool {
+        self.limit > 0.0
+    }
+
+    /// Minutes left, never below 0.
+    fn remaining(&self, now: u64) -> f64 {
+        if !self.limited() {
+            return 0.0;
+        }
+        let elapsed = now.saturating_sub(self.origin_ms) as f64 / 60_000.0;
+        (self.limit - elapsed).max(0.0)
+    }
+
+    /// A limit is used up when less than six seconds remain.
+    fn expired(&self, now: u64) -> bool {
+        self.limited() && self.remaining(now) < 0.1
+    }
 }
 
 #[derive(Clone)]
@@ -1670,8 +1702,7 @@ impl RecorderApp {
         target: String,
         auto: bool,
         segment: f64,
-        max_minutes: f64,
-        origin_ms: u64,
+        session: Session,
         quality: String,
         out: PathBuf,
     ) -> bool {
@@ -1756,7 +1787,7 @@ impl RecorderApp {
         if segment > 0.0 {
             command.arg("--segment-minutes").arg(minutes_arg(segment));
         }
-        let remaining = remaining_minutes(max_minutes, origin_ms);
+        let remaining = session.remaining(now_ms());
         if remaining > 0.0 {
             command.arg("--max-minutes").arg(minutes_arg(remaining));
         }
@@ -1780,8 +1811,7 @@ impl RecorderApp {
                     id: id.clone(),
                     target,
                     quality: quality.clone(),
-                    max_minutes,
-                    origin_ms,
+                    session,
                     out,
                     pid,
                     started_ms: now,
@@ -1814,15 +1844,15 @@ impl RecorderApp {
         self.start_watch_run(username, auto, None);
     }
 
-    /// `session` is the limit and start of a run to continue after a restart.
-    fn start_watch_run(&mut self, username: &str, auto: bool, session: Option<(f64, u64)>) {
+    /// `session` is the run to continue after a restart.
+    fn start_watch_run(&mut self, username: &str, auto: bool, session: Option<Session>) {
         let Some(watch) = self.watch_by_key(username).cloned() else {
             return;
         };
         let quality = self.watch_quality(&watch);
-        let (max_minutes, origin_ms) =
-            session.unwrap_or_else(|| (self.watch_max_minutes(&watch), now_ms()));
-        if max_minutes > 0.0 && remaining_minutes(max_minutes, origin_ms) < 0.1 {
+        let session = session
+            .unwrap_or_else(|| Session::new(self.watch_max_minutes(&watch), now_ms()));
+        if session.expired(now_ms()) {
             if let Some(watched) = self.watch_mut(&watch.username) {
                 watched.auto = false;
             }
@@ -1842,8 +1872,7 @@ impl RecorderApp {
             watch.username.clone(),
             auto,
             segment,
-            max_minutes,
-            origin_ms,
+            session,
             quality,
             out,
         ) {
@@ -2014,20 +2043,19 @@ impl RecorderApp {
 
     /// Keep the session only when the recorder ended in an unexpected way.
     /// A normal finish, an offline model or a stop by the user starts from zero.
-    fn resume_session(&self, username: &str) -> Option<(f64, u64)> {
+    fn resume_session(&self, username: &str) -> Option<Session> {
         let key = target_key(username);
-        let end = now_ms();
-        self.jobs
+        let now = now_ms();
+        let job = self
+            .jobs
             .iter()
             .filter(|job| target_key(&job.target) == key)
-            .find(|job| {
-                job.max_minutes > 0.0
-                    && matches!(job.status, Status::Error | Status::Ended)
-                    && job
-                        .ended_ms
-                        .is_some_and(|ended| end.saturating_sub(ended) < 300_000)
-            })
-            .map(|job| (job.max_minutes, job.origin_ms))
+            .max_by_key(|job| job.started_ms)?;
+        let recent = job
+            .ended_ms
+            .is_some_and(|ended| now.saturating_sub(ended) < 300_000);
+        (job.session.limited() && matches!(job.status, Status::Error | Status::Ended) && recent)
+            .then_some(job.session)
     }
 
     fn stop_job(&mut self, id: &str) {
@@ -2238,7 +2266,7 @@ impl RecorderApp {
     /// Restart a recorder that is alive but has written nothing for a while.
     fn restart_stalled(&mut self) {
         let now = Instant::now();
-        let mut stalled: Vec<(String, String, bool, u32, f64, f64, u64)> = Vec::new();
+        let mut stalled: Vec<(String, String, bool, u32, Session)> = Vec::new();
         for job in &self.jobs {
             if !job.alive()
                 || job.child.is_none()
@@ -2247,18 +2275,15 @@ impl RecorderApp {
             {
                 continue;
             }
-            let remaining = remaining_minutes(job.max_minutes, job.origin_ms);
             stalled.push((
                 job.id.clone(),
                 job.target.clone(),
                 job.auto,
                 job.restarts,
-                remaining,
-                job.max_minutes,
-                job.origin_ms,
+                job.session,
             ));
         }
-        for (id, target, auto, restarts, remaining, limit, origin) in stalled {
+        for (id, target, auto, restarts, session) in stalled {
             if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                 if let Some(mut child) = job.child.take() {
                     let _ = child.kill();
@@ -2266,8 +2291,7 @@ impl RecorderApp {
                 }
                 job.status = Status::Ended;
                 job.ended_ms = Some(now_ms());
-                job.note = if restarts >= MAX_RESTARTS || (remaining > 0.0 && remaining < 0.1)
-                {
+                job.note = if restarts >= MAX_RESTARTS || session.expired(now_ms()) {
                     "no new data, gave up".into()
                 } else {
                     "no new data, restarted".into()
@@ -2287,7 +2311,7 @@ impl RecorderApp {
                 );
                 continue;
             }
-            if remaining > 0.0 && remaining < 0.1 {
+            if session.expired(now_ms()) {
                 if let Some(watch) = self.watch_mut_for_target(&target) {
                     watch.auto = false;
                 }
@@ -2306,7 +2330,7 @@ impl RecorderApp {
                     restarts + 1
                 ),
             );
-            self.start_watch_run(&target, auto, Some((limit, origin)));
+            self.start_watch_run(&target, auto, Some(session));
             if let Some(job) = self.jobs.first_mut() {
                 if job.target == target && job.status.active() {
                     job.restarts = restarts + 1;
@@ -2654,12 +2678,14 @@ impl RecorderApp {
                 id: record.id,
                 target: record.target,
                 quality: record.quality,
-                max_minutes: record.max_minutes,
-                origin_ms: if record.origin_ms > 0 {
-                    record.origin_ms
-                } else {
-                    record.started_ms
-                },
+                session: Session::new(
+                    record.max_minutes,
+                    if record.origin_ms > 0 {
+                        record.origin_ms
+                    } else {
+                        record.started_ms
+                    },
+                ),
                 out: PathBuf::from(record.out),
                 pid: record.pid,
                 started_ms: record.started_ms,
@@ -2689,8 +2715,8 @@ impl RecorderApp {
                 id: job.id.clone(),
                 target: job.target.clone(),
                 quality: job.quality.clone(),
-                max_minutes: job.max_minutes,
-                origin_ms: job.origin_ms,
+                max_minutes: job.session.limit,
+                origin_ms: job.session.origin_ms,
                 out: job.out.to_string_lossy().into_owned(),
                 pid: job.pid,
                 started_ms: job.started_ms,
@@ -3392,20 +3418,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Minutes left in a session: the limit minus the time since its start.
-/// 0 means no limit, and a negative result becomes 0.
-fn remaining_minutes_at(limit: f64, origin_ms: u64, now: u64) -> f64 {
-    if limit <= 0.0 {
-        return 0.0;
-    }
-    let elapsed = now.saturating_sub(origin_ms) as f64 / 60_000.0;
-    (limit - elapsed).max(0.0)
-}
-
-fn remaining_minutes(limit: f64, origin_ms: u64) -> f64 {
-    remaining_minutes_at(limit, origin_ms, now_ms())
-}
-
 fn fmt_duration_ms(ms: u64) -> String {
     let total = ms / 1000;
     let hours = total / 3600;
@@ -3500,8 +3512,8 @@ fn target_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_start_ms, fmt_minutes, hit_max, human_time, minutes_arg, remaining_minutes_at,
-        safe_name, target_key,
+        file_start_ms, fmt_minutes, hit_max, human_time, minutes_arg, safe_name, target_key,
+        Session,
     };
     use crate::record::MAX_MARKER;
     use chrono::TimeZone;
@@ -3510,10 +3522,15 @@ mod tests {
     #[test]
     fn counts_the_time_left_in_a_session() {
         let start = 1_000_000u64;
-        assert_eq!(remaining_minutes_at(60.0, start, start), 60.0);
-        assert_eq!(remaining_minutes_at(60.0, start, start + 30 * 60_000), 30.0);
-        assert_eq!(remaining_minutes_at(60.0, start, start + 61 * 60_000), 0.0);
-        assert_eq!(remaining_minutes_at(0.0, start, start + 90 * 60_000), 0.0);
+        let session = Session::new(60.0, start);
+        assert_eq!(session.remaining(start), 60.0);
+        assert_eq!(session.remaining(start + 30 * 60_000), 30.0);
+        assert_eq!(session.remaining(start + 61 * 60_000), 0.0);
+        assert!(session.expired(start + 61 * 60_000));
+        assert!(!session.expired(start + 59 * 60_000));
+        let open = Session::new(0.0, start);
+        assert_eq!(open.remaining(start + 90 * 60_000), 0.0);
+        assert!(!open.expired(start + 90 * 60_000));
     }
 
     #[test]
