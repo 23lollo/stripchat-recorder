@@ -21,12 +21,14 @@ Release 3.0.0 is published. These items go into the next release.
   code as the window, and prints a summary. `--ffmpeg` picks the binary.
 - Update check: the window compares its version with the latest GitHub release
   in the background and shows a banner with Open release and Dismiss.
+- Library page: local index (`.ui/library.json`) with search, duration, size and
+  preview frames. The scan and the frames run in background threads and only
+  read finished files.
 
 ## Next
 
-1. Library: local index (SQLite) with search and thumbnails.
-2. Windows installer.
-3. Builds for macOS and Linux.
+1. Windows installer.
+2. Builds for macOS and Linux.
 
 ## Code signing
 

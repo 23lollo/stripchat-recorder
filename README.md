@@ -140,6 +140,11 @@ does the same on demand with `stripchat-recorder --fix DIR`, also on another
 folder, and prints a summary at the end. `--ffmpeg PATH` picks the binary, so
 `--fix` works where ffmpeg is not on PATH.
 
+**Library** lists the saved files with a preview frame, duration and size, and
+searches by model or file name. It reads finished files only, in the
+background, so recordings keep running. Duration is an estimate: from the time
+in the file name to the last change of the file.
+
 At startup the window asks GitHub for the latest release. When a newer one
 exists, a small banner shows **Open release** and **Dismiss**; a dismissed
 version stays hidden until the next one. A failed check, for example offline,

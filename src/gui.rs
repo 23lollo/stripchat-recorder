@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, RichText};
@@ -255,6 +255,27 @@ impl Job {
             }
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LibraryEntry {
+    path: String,
+    model: String,
+    name: String,
+    bytes: u64,
+    modified_ms: u64,
+    duration_ms: u64,
+}
+
+struct ThumbJob {
+    key: String,
+    video: PathBuf,
+}
+
+struct Thumb {
+    key: String,
+    size: [usize; 2],
+    rgba: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -524,11 +545,42 @@ struct RecorderApp {
     ffmpeg_ready: bool,
     error: String,
     totals_at: Option<Instant>,
+    library_open: bool,
+    library_query: String,
+    library: Vec<LibraryEntry>,
+    library_scan: Option<Receiver<Vec<LibraryEntry>>>,
+    library_scanned_at: Option<Instant>,
+    thumb_tx: Sender<ThumbJob>,
+    thumb_rx: Receiver<Thumb>,
+    thumbs: HashMap<String, egui::TextureHandle>,
+    thumb_pending: HashSet<String>,
+    thumb_failed: HashSet<String>,
 }
 
 impl RecorderApp {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let state = root.join(".ui");
+        let (thumb_tx, thumb_jobs) = mpsc::channel::<ThumbJob>();
+        let (thumb_done, thumb_rx) = mpsc::channel::<Thumb>();
+        std::thread::spawn(move || {
+            while let Ok(job) = thumb_jobs.recv() {
+                let thumb = match make_thumb(&job.video) {
+                    Some((rgba, size)) => Thumb {
+                        key: job.key,
+                        size,
+                        rgba,
+                    },
+                    None => Thumb {
+                        key: job.key,
+                        size: [0, 0],
+                        rgba: Vec::new(),
+                    },
+                };
+                if thumb_done.send(thumb).is_err() {
+                    break;
+                }
+            }
+        });
         let mut app = Self {
             jobs_file: state.join("jobs.json"),
             prefs_file: state.join("gui.json"),
@@ -573,11 +625,22 @@ impl RecorderApp {
             ffmpeg_ready: false,
             error: String::new(),
             totals_at: None,
+            library_open: false,
+            library_query: String::new(),
+            library: Vec::new(),
+            library_scan: None,
+            library_scanned_at: None,
+            thumb_tx,
+            thumb_rx,
+            thumbs: HashMap::new(),
+            thumb_pending: HashSet::new(),
+            thumb_failed: HashSet::new(),
         };
         app.load_prefs();
         app.load_watches();
         app.load_history();
         app.load_jobs();
+        app.load_library();
         style(&cc.egui_ctx, Palette::new(app.dark));
         app.ffmpeg_ready = ffmpeg_available();
         if app.watches.is_empty() {
@@ -796,6 +859,16 @@ impl RecorderApp {
                 }
                 ui.separator();
                 if ui
+                    .button(RichText::new("Library").small())
+                    .on_hover_text("Search the saved recordings.")
+                    .clicked()
+                {
+                    self.library_open = true;
+                    self.settings = None;
+                    self.watch_settings = None;
+                }
+                ui.separator();
+                if ui
                     .button(RichText::new("⚙").size(17.0))
                     .on_hover_text("Open settings")
                     .clicked()
@@ -805,6 +878,7 @@ impl RecorderApp {
                         self.settings = Some(draft);
                     }
                     self.watch_settings = None;
+                    self.library_open = false;
                 }
             });
         });
@@ -2264,6 +2338,7 @@ impl RecorderApp {
 
         self.poll_watches();
         self.check_updates();
+        self.drain_library();
         self.drain_part_recovery();
 
         if self
@@ -2382,6 +2457,270 @@ impl RecorderApp {
             std::thread::spawn(move || {
                 let _ = tx.send(latest_release());
             });
+        }
+    }
+
+    fn library_folders(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.out_path()];
+        for watch in &self.watches {
+            folders.push(self.watch_base(watch));
+        }
+        folders.sort();
+        folders.dedup();
+        folders
+    }
+
+    /// Scan the folders in the background. Only reads names and sizes.
+    fn library_scan(&mut self) {
+        if self.library_scan.is_some() {
+            return;
+        }
+        let folders = self.library_folders();
+        let (tx, rx) = mpsc::channel();
+        self.library_scan = Some(rx);
+        std::thread::spawn(move || {
+            let mut files = Vec::new();
+            for folder in &folders {
+                collect_recordings(folder, 0, &mut files);
+            }
+            let mut seen = HashSet::new();
+            let mut entries: Vec<LibraryEntry> = files
+                .into_iter()
+                .filter_map(|(path, modified, bytes)| {
+                    if !seen.insert(path.clone()) {
+                        return None;
+                    }
+                    let modified_ms = modified
+                        .duration_since(UNIX_EPOCH)
+                        .map(|since| since.as_millis() as u64)
+                        .unwrap_or(0);
+                    Some(library_entry(path, bytes, modified_ms))
+                })
+                .collect();
+            entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+            let _ = tx.send(entries);
+        });
+    }
+
+    fn drain_library(&mut self) {
+        let Some(rx) = &self.library_scan else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(entries) => {
+                self.library = entries;
+                self.library_scan = None;
+                self.save_library();
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.library_scan = None,
+        }
+    }
+
+    fn load_library(&mut self) {
+        let Ok(text) = fs::read_to_string(self.state.join("library.json")) else {
+            return;
+        };
+        if let Ok(entries) = serde_json::from_str::<Vec<LibraryEntry>>(&text) {
+            self.library = entries;
+        }
+    }
+
+    fn save_library(&self) {
+        if let Ok(text) = serde_json::to_string(&self.library) {
+            let _ = fs::write(self.state.join("library.json"), text);
+        }
+    }
+
+    fn drain_thumbs(&mut self, ctx: &egui::Context) {
+        loop {
+            let thumb = match self.thumb_rx.try_recv() {
+                Ok(thumb) => thumb,
+                Err(_) => break,
+            };
+            self.thumb_pending.remove(&thumb.key);
+            if thumb.rgba.is_empty() {
+                self.thumb_failed.insert(thumb.key);
+                continue;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(thumb.size, &thumb.rgba);
+            let texture =
+                ctx.load_texture(thumb.key.clone(), image, egui::TextureOptions::LINEAR);
+            self.thumbs.insert(thumb.key, texture);
+        }
+    }
+
+    fn library_view(&mut self, ui: &mut egui::Ui) {
+        if self.library_scan.is_none()
+            && self
+                .library_scanned_at
+                .map(|at| at.elapsed() > Duration::from_secs(120))
+                .unwrap_or(true)
+        {
+            self.library_scanned_at = Some(Instant::now());
+            self.library_scan();
+        }
+        let pal = self.palette();
+        let mut back = false;
+        let mut refresh = false;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("< Back")
+                .on_hover_text("Return to the model list.")
+                .clicked()
+            {
+                back = true;
+            }
+            ui.label(RichText::new("LIBRARY").size(18.0).strong().color(pal.ink));
+            let refresh_text = if self.library_scan.is_some() {
+                "Scanning..."
+            } else {
+                "Refresh"
+            };
+            if ui.button(refresh_text).clicked() {
+                refresh = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} files", self.library.len()))
+                        .small()
+                        .color(pal.muted),
+                );
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Search");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_query)
+                    .desired_width(320.0)
+                    .hint_text("model or file name"),
+            );
+            if !self.library_query.is_empty() && ui.small_button("Clear").clicked() {
+                self.library_query.clear();
+            }
+        });
+        ui.add_space(4.0);
+        let query = self.library_query.trim().to_lowercase();
+        let library = &self.library;
+        let thumbs = &self.thumbs;
+        let pending = &self.thumb_pending;
+        let failed = &self.thumb_failed;
+        let mut requests: Vec<ThumbJob> = Vec::new();
+        let mut cut = false;
+        egui::ScrollArea::vertical()
+            .id_salt("library_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut shown = 0usize;
+                for entry in library {
+                    if !query.is_empty() && !library_matches(entry, &query) {
+                        continue;
+                    }
+                    if shown >= 400 {
+                        cut = true;
+                        break;
+                    }
+                    shown += 1;
+                    let key = library_key(entry);
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(128.0, 72.0), egui::Sense::hover());
+                        match thumbs.get(&key) {
+                            Some(texture) => {
+                                ui.put(
+                                    rect,
+                                    egui::Image::new((texture.id(), rect.size()))
+                                        .fit_to_exact_size(rect.size()),
+                                );
+                            }
+                            None => {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    pal.muted.gamma_multiply(0.25),
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "preview",
+                                    egui::FontId::proportional(11.0),
+                                    pal.muted,
+                                );
+                            }
+                        }
+                        ui.vertical(|ui| {
+                            let model = if entry.model.is_empty() {
+                                "unknown model"
+                            } else {
+                                entry.model.as_str()
+                            };
+                            let duration = if entry.duration_ms > 0 {
+                                human_time(entry.duration_ms / 1000)
+                            } else {
+                                "-".to_string()
+                            };
+                            ui.label(RichText::new(&entry.name).strong().color(pal.ink));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {}",
+                                    model,
+                                    duration,
+                                    size_label(entry.bytes)
+                                ))
+                                .small()
+                                .color(pal.muted),
+                            );
+                        });
+                        if ui.small_button("Open").clicked() {
+                            let _ = open::that(&entry.path);
+                        }
+                        if ui
+                            .small_button("Folder")
+                            .on_hover_text("Open the folder that holds this file.")
+                            .clicked()
+                        {
+                            if let Some(parent) = Path::new(&entry.path).parent() {
+                                open_folder(parent);
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    if thumbs.get(&key).is_none()
+                        && !pending.contains(&key)
+                        && !failed.contains(&key)
+                    {
+                        requests.push(ThumbJob {
+                            key,
+                            video: PathBuf::from(&entry.path),
+                        });
+                    }
+                }
+            });
+        for job in requests {
+            self.thumb_pending.insert(job.key.clone());
+            let _ = self.thumb_tx.send(job);
+        }
+        if cut {
+            ui.label(
+                RichText::new("Showing the first 400 files. Use the search to narrow down.")
+                    .small()
+                    .color(pal.muted),
+            );
+        }
+        if self.library.is_empty() && self.library_scan.is_none() {
+            ui.label(
+                RichText::new("No files yet. Start a recording, then press Refresh.")
+                    .color(pal.muted),
+            );
+        }
+        if back {
+            self.library_open = false;
+        }
+        if refresh && self.library_scan.is_none() {
+            self.library_scanned_at = Some(Instant::now());
+            self.library_scan();
         }
     }
 
@@ -2864,6 +3203,7 @@ impl RecorderApp {
 impl eframe::App for RecorderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.drain_thumbs(ui.ctx());
         self.handle_close(ui.ctx());
         self.fit_window(ui.ctx());
         let error = self.error.clone();
@@ -2995,6 +3335,8 @@ impl eframe::App for RecorderApp {
                 self.global_settings(ui);
             } else if self.watch_settings.is_some() {
                 self.watch_settings_panel(ui);
+            } else if self.library_open {
+                self.library_view(ui);
             } else {
                 self.models_view(ui);
             }
@@ -3218,6 +3560,75 @@ fn other_instance(lock: &Path) -> Option<u32> {
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let pid = value.get("pid")?.as_u64()? as u32;
     (pid != std::process::id() && pid_alive(pid)).then_some(pid)
+}
+
+/// Grab one frame with ffmpeg as raw RGBA. Runs in its own thread.
+fn make_thumb(video: &Path) -> Option<(Vec<u8>, [usize; 2])> {
+    const WIDTH: usize = 128;
+    const HEIGHT: usize = 72;
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-v", "error", "-ss", "2", "-i"])
+        .arg(video)
+        .args(["-frames:v", "1"])
+        .args([
+            "-vf",
+            "scale=128:72:force_original_aspect_ratio=increase,crop=128:72",
+        ])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().ok()?;
+    if output.stdout.len() != WIDTH * HEIGHT * 4 {
+        return None;
+    }
+    Some((output.stdout, [WIDTH, HEIGHT]))
+}
+
+fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let model = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let duration_ms = file_start_ms(&path)
+        .filter(|start| modified_ms > *start)
+        .map(|start| modified_ms - start)
+        .unwrap_or(0);
+    LibraryEntry {
+        path: path.to_string_lossy().into_owned(),
+        model,
+        name,
+        bytes,
+        modified_ms,
+        duration_ms,
+    }
+}
+
+fn library_matches(entry: &LibraryEntry, query: &str) -> bool {
+    entry.model.to_lowercase().contains(query) || entry.name.to_lowercase().contains(query)
+}
+
+fn library_key(entry: &LibraryEntry) -> String {
+    format!("{}#{}", entry.path, entry.modified_ms)
+}
+
+fn size_label(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb)
+    }
 }
 
 fn open_folder(path: &Path) {
@@ -3516,12 +3927,40 @@ fn target_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_start_ms, fmt_minutes, hit_max, human_time, is_newer, minutes_arg, safe_name,
-        target_key, Session,
+        file_start_ms, fmt_minutes, hit_max, human_time, is_newer, library_entry, library_matches,
+        minutes_arg, safe_name, target_key, Session,
     };
     use crate::record::MAX_MARKER;
     use chrono::TimeZone;
     use std::path::Path;
+
+    #[test]
+    fn reads_a_library_entry_from_the_file_name() {
+        let modified = chrono::Local
+            .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis() as u64;
+        let entry = library_entry(
+            std::path::PathBuf::from("recordings\\alice\\alice_20261210_100000_000.mp4"),
+            2_000_000,
+            modified,
+        );
+        assert_eq!(entry.model, "alice");
+        assert_eq!(entry.name, "alice_20261210_100000_000.mp4");
+        assert!(entry.duration_ms > 0);
+    }
+
+    #[test]
+    fn matches_the_library_search() {
+        let entry = library_entry(
+            std::path::PathBuf::from("recordings\\alice\\alice_20261210_100000_000.mp4"),
+            1,
+            2,
+        );
+        assert!(library_matches(&entry, "ali"));
+        assert!(library_matches(&entry, "alice"));
+        assert!(!library_matches(&entry, "bob"));
+    }
 
     #[test]
     fn compares_versions() {
