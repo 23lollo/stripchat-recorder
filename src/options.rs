@@ -103,18 +103,26 @@ pub fn parse_args(args: &[String]) -> Result<Options> {
     if opts.poll < 5 {
         opts.poll = 5;
     }
-    if opts.segment_minutes.is_some_and(|m| m <= 0.0) {
-        bail!("--segment-minutes must be greater than zero");
+    if opts
+        .segment_minutes
+        .is_some_and(|m| !m.is_finite() || m <= 0.0)
+    {
+        bail!("--segment-minutes must be a number greater than zero");
     }
-    if opts.max_minutes.is_some_and(|m| m <= 0.0) {
-        bail!("--max-minutes must be greater than zero");
+    if opts.max_minutes.is_some_and(|m| !m.is_finite() || m <= 0.0) {
+        bail!("--max-minutes must be a number greater than zero");
+    }
+    if opts.timeout == 0 {
+        bail!("--timeout must be at least 1 second");
     }
     opts.connections = opts.connections.clamp(1, 32);
     Ok(opts)
 }
 
-pub const HELP: &str = "\
-stripchat-recorder 3.0.0 - record streams you have the right to record.
+pub const HELP: &str = concat!(
+    "stripchat-recorder ",
+    env!("CARGO_PKG_VERSION"),
+    " - record streams you have the right to record.
 
 Usage:
   stripchat-recorder <model|room URL|.m3u8 URL> [options]
@@ -138,4 +146,5 @@ Options:
       --fix DIR             recover old .part files in DIR and exit
   -h, --help                show this help
   -V, --version             show the version
-";
+"
+);

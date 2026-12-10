@@ -139,6 +139,13 @@ fn parse_target(raw: &str) -> Result<Target> {
             .path_segments()
             .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
             .map(|segment| segment.trim_start_matches('@').to_string())
+            .or_else(|| {
+                parsed
+                    .fragment()
+                    .map(|fragment| fragment.trim_start_matches('!').trim_start_matches('/'))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
             .ok_or_else(|| anyhow!("that URL has no model name in it"))?;
         return Ok(Target::User(name));
     }
@@ -496,6 +503,14 @@ mod tests {
             master_url(123456),
             "https://edge-hls.doppiocdn.com/hls/123456/master/123456_auto.m3u8"
         );
+    }
+
+    #[test]
+    fn reads_a_model_from_a_hash_url() {
+        match parse_target("https://stripchat.com/#!SomeModel").unwrap() {
+            Target::User(name) => assert_eq!(name, "SomeModel"),
+            _ => panic!("expected a model name"),
+        }
     }
 
     #[test]
