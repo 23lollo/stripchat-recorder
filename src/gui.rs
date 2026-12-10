@@ -2467,7 +2467,7 @@ impl RecorderApp {
                 let mut parts = Vec::new();
                 collect_parts(&folder, 0, &protected, &mut parts);
                 for path in parts {
-                    let _ = tx.send(finish_part(&path).message);
+                    let _ = tx.send(finish_part(&path, "ffmpeg").message);
                 }
             }
         });

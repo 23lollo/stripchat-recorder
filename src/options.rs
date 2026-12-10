@@ -133,7 +133,7 @@ Options:
       --delete-ts           delete the .ts after a successful remux
       --timeout SEC         HTTP timeout (default: 15)
       --connections N       parallel segment downloads per run (default: 6)
-      --ffmpeg PATH         ffmpeg binary used for the remux
+      --ffmpeg PATH         ffmpeg binary used for the remux and for --fix
       --check               report status and exit (0 live, 3 offline, 4 advert)
       --fix DIR             recover old .part files in DIR and exit
   -h, --help                show this help

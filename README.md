@@ -61,7 +61,7 @@ the same (see the desktop app).
 | `--delete-ts` | off | delete the `.ts` after a successful remux |
 | `--timeout SEC` | `15` | HTTP timeout |
 | `--connections N` | `6` | parallel segment downloads, capped at 32 |
-| `--ffmpeg PATH` | PATH lookup | binary used for the remux |
+| `--ffmpeg PATH` | PATH lookup | binary used for the remux and for `--fix` |
 
 Exit codes: `0` done, `1` error, `2` bad usage, `3` offline, `4` advert/preview.
 
@@ -137,7 +137,8 @@ ends. If the app or the recorder is killed, the file stays `.part`. The window
 looks for old `.part` files every minute and converts them to MP4 with ffmpeg
 (or renames them to `.ts` when ffmpeg fails), so they open in a player. The CLI
 does the same on demand with `stripchat-recorder --fix DIR`, also on another
-folder, and prints a summary at the end.
+folder, and prints a summary at the end. `--ffmpeg PATH` picks the binary, so
+`--fix` works where ffmpeg is not on PATH.
 
 Settings are also reachable while a recording runs; they apply to new
 recordings.

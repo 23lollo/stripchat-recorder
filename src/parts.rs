@@ -29,8 +29,8 @@ pub struct FixSummary {
     pub failed: usize,
 }
 
-/// Find the old `.part` files in a folder and finish each one.
-pub fn fix_folder(folder: &Path) -> (FixSummary, Vec<FixLine>) {
+/// Find the old `.part` files in a folder and finish each one with `ffmpeg`.
+pub fn fix_folder(folder: &Path, ffmpeg: &str) -> (FixSummary, Vec<FixLine>) {
     let mut paths = Vec::new();
     collect_parts(folder, 0, &[], &mut paths);
     let mut summary = FixSummary {
@@ -39,7 +39,7 @@ pub fn fix_folder(folder: &Path) -> (FixSummary, Vec<FixLine>) {
     };
     let mut lines = Vec::new();
     for path in paths {
-        let line = finish_part(&path);
+        let line = finish_part(&path, ffmpeg);
         match line.outcome {
             Fixed::Recovered => summary.recovered += 1,
             Fixed::Removed => summary.removed += 1,
@@ -90,7 +90,7 @@ pub fn collect_parts(dir: &Path, depth: usize, protected: &[PathBuf], out: &mut 
 }
 
 /// Turn a leftover `.part` into a file that opens in a player.
-pub fn finish_part(path: &Path) -> FixLine {
+pub fn finish_part(path: &Path, ffmpeg: &str) -> FixLine {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -115,7 +115,7 @@ pub fn finish_part(path: &Path) -> FixLine {
     let container = if part_is_ts(path) { "ts" } else { "mp4" };
     let target = path.with_extension(container);
     let mp4_target = path.with_extension("mp4");
-    if remux_file(path, &mp4_target) {
+    if remux_file(path, &mp4_target, ffmpeg) {
         return match fs::remove_file(path) {
             Ok(()) => FixLine {
                 outcome: Fixed::Recovered,
@@ -161,8 +161,8 @@ fn part_is_ts(path: &Path) -> bool {
     file.read_exact(&mut first).is_ok() && first[0] == 0x47
 }
 
-fn remux_file(source: &Path, target: &Path) -> bool {
-    let mut command = Command::new("ffmpeg");
+fn remux_file(source: &Path, target: &Path, ffmpeg: &str) -> bool {
+    let mut command = Command::new(ffmpeg);
     command
         .arg("-y")
         .arg("-hide_banner")

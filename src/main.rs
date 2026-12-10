@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     };
 
     if let Some(folder) = opts.fix.clone() {
-        return fix_parts(folder);
+        return fix_parts(folder, opts.ffmpeg.clone());
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -107,9 +107,9 @@ async fn cli_run(opts: Options) -> Result<u8> {
     }
 }
 
-fn fix_parts(folder: PathBuf) -> ExitCode {
+fn fix_parts(folder: PathBuf, ffmpeg: String) -> ExitCode {
     println!("Looking for old .part files in {}", folder.display());
-    let (summary, lines) = parts::fix_folder(&folder);
+    let (summary, lines) = parts::fix_folder(&folder, &ffmpeg);
     for line in &lines {
         println!("{}", line.message);
     }
