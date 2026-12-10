@@ -17,14 +17,15 @@ Release 3.0.0 is published. These items go into the next release.
   end or an offline model starts from zero.
 - Retention per model: **Keep files** (newest N) and **Delete older** (X days).
   Checked after each recording and every five minutes.
+- `--fix DIR` in the CLI: recovers old `.part` files in any folder with the same
+  code as the window, and prints a summary.
 
 ## Next
 
-1. `--fix` in the CLI: recover `.part` files in any folder.
-2. Update check against the latest release.
-3. Library: local index (SQLite) with search and thumbnails.
-4. Windows installer.
-5. Builds for macOS and Linux.
+1. Update check against the latest release.
+2. Library: local index (SQLite) with search and thumbnails.
+3. Windows installer.
+4. Builds for macOS and Linux.
 
 ## Code signing
 

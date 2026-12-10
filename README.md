@@ -40,6 +40,9 @@ stripchat-recorder some_model -q 720p --segment-minutes 30
 
 # status only: exit 0 live, 3 offline, 4 advert/preview
 stripchat-recorder --check some_model
+
+# recover old .part files left by a crash, in any folder
+stripchat-recorder --fix recordings
 ```
 
 Stop with `Ctrl+C`: the current file is closed and remuxed. A stop file can do
@@ -132,7 +135,9 @@ runs at a time (`.ui/gui.lock`).
 A recorder writes `<model>_<date>_<time>.part` and renames or remuxes it when it
 ends. If the app or the recorder is killed, the file stays `.part`. The window
 looks for old `.part` files every minute and converts them to MP4 with ffmpeg
-(or renames them to `.ts` when ffmpeg fails), so they open in a player.
+(or renames them to `.ts` when ffmpeg fails), so they open in a player. The CLI
+does the same on demand with `stripchat-recorder --fix DIR`, also on another
+folder, and prints a summary at the end.
 
 Settings are also reachable while a recording runs; they apply to new
 recordings.

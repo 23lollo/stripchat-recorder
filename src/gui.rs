@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{self, ModelInfo};
 use crate::options::Options;
+use crate::parts::{collect_parts, finish_part};
 use crate::record::MAX_MARKER;
 
 const ACCENT: Color32 = Color32::from_rgb(225, 29, 72);
@@ -2466,7 +2467,7 @@ impl RecorderApp {
                 let mut parts = Vec::new();
                 collect_parts(&folder, 0, &protected, &mut parts);
                 for path in parts {
-                    let _ = tx.send(finish_part(&path));
+                    let _ = tx.send(finish_part(&path).message);
                 }
             }
         });
@@ -3200,79 +3201,6 @@ fn collect_recordings(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTi
     }
 }
 
-fn collect_parts(dir: &Path, depth: usize, protected: &[PathBuf], out: &mut Vec<PathBuf>) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            collect_parts(&path, depth + 1, protected, out);
-            continue;
-        }
-        if protected.iter().any(|folder| path.starts_with(folder)) {
-            continue;
-        }
-        let is_part = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
-        if !is_part {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(120));
-        if old {
-            out.push(path);
-        }
-    }
-}
-
-/// Turn a leftover `.part` into a file that opens in a player.
-fn finish_part(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !file_is_idle(path) {
-        return format!("{name}: still being written, left alone");
-    }
-    let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-    if size == 0 {
-        return match fs::remove_file(path) {
-            Ok(()) => format!("{name}: empty file removed"),
-            Err(_) => format!("{name}: empty file, still in use"),
-        };
-    }
-    let container = if part_is_ts(path) { "ts" } else { "mp4" };
-    let target = path.with_extension(container);
-    let mp4_target = path.with_extension("mp4");
-    if remux_file(path, &mp4_target) {
-        return match fs::remove_file(path) {
-            Ok(()) => format!("{name}: recovered as {}", file_label(&mp4_target)),
-            Err(_) => {
-                let _ = fs::remove_file(&mp4_target);
-                format!("{name}: still in use, left alone")
-            }
-        };
-    }
-    let _ = fs::remove_file(&mp4_target);
-    match fs::rename(path, &target) {
-        Ok(()) => format!("{name}: recovered as {}", file_label(&target)),
-        Err(err) => format!("{name}: could not recover the file ({err})"),
-    }
-}
-
 /// Free bytes on the volume that holds the folder, or `None` when unknown.
 #[cfg(windows)]
 fn free_space(path: &Path) -> Option<u64> {
@@ -3300,53 +3228,6 @@ fn free_space(path: &Path) -> Option<u64> {
     let text = String::from_utf8_lossy(&output.stdout);
     let kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
     Some(kb * 1024)
-}
-
-fn file_label(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn file_is_idle(path: &Path) -> bool {
-    let first = fs::metadata(path).map(|meta| meta.len()).ok();
-    std::thread::sleep(Duration::from_millis(1500));
-    let second = fs::metadata(path).map(|meta| meta.len()).ok();
-    first.is_some() && first == second
-}
-
-fn part_is_ts(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let mut first = [0u8; 1];
-    file.read_exact(&mut first).is_ok() && first[0] == 0x47
-}
-
-fn remux_file(source: &Path, target: &Path) -> bool {
-    let mut command = Command::new("ffmpeg");
-    command
-        .arg("-y")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(source)
-        .arg("-c")
-        .arg("copy")
-        .arg("-movflags")
-        .arg("+faststart")
-        .arg(target);
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
 }
 
 fn file_start_ms(path: &Path) -> Option<u64> {

@@ -1,9 +1,10 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
 
-use stripchat_recorder::{api, gui, hls, log, options, record};
+use stripchat_recorder::{api, gui, hls, log, options, parts, record};
 
 use options::Options;
 
@@ -28,6 +29,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Some(folder) = opts.fix.clone() {
+        return fix_parts(folder);
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -99,6 +104,28 @@ async fn cli_run(opts: Options) -> Result<u8> {
         if !pause(opts.poll).await {
             return Ok(0);
         }
+    }
+}
+
+fn fix_parts(folder: PathBuf) -> ExitCode {
+    println!("Looking for old .part files in {}", folder.display());
+    let (summary, lines) = parts::fix_folder(&folder);
+    for line in &lines {
+        println!("{}", line.message);
+    }
+    if summary.found == 0 {
+        println!("No old .part files found.");
+        return ExitCode::SUCCESS;
+    }
+    println!();
+    println!(
+        "Done: {} found, {} recovered, {} empty removed, {} skipped, {} failed.",
+        summary.found, summary.recovered, summary.removed, summary.skipped, summary.failed
+    );
+    if summary.failed > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

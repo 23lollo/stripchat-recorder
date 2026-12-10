@@ -18,6 +18,7 @@ pub struct Options {
     pub delete_ts: bool,
     pub timeout: u64,
     pub check: bool,
+    pub fix: Option<PathBuf>,
     pub ffmpeg: String,
     pub connections: usize,
 }
@@ -36,6 +37,7 @@ impl Default for Options {
             delete_ts: false,
             timeout: 15,
             check: false,
+            fix: None,
             ffmpeg: "ffmpeg".into(),
             connections: 6,
         }
@@ -75,6 +77,7 @@ pub fn parse_args(args: &[String]) -> Result<Options> {
                 opts.connections = value(args, &mut index, arg)?.parse()?;
             }
             "--check" => opts.check = true,
+            "--fix" => opts.fix = Some(PathBuf::from(value(args, &mut index, arg)?)),
             other if other.starts_with('-') => bail!("unknown option: {other}"),
             other => {
                 if !opts.target.is_empty() {
@@ -84,6 +87,15 @@ pub fn parse_args(args: &[String]) -> Result<Options> {
             }
         }
         index += 1;
+    }
+    if let Some(folder) = &opts.fix {
+        if !opts.target.is_empty() {
+            bail!("--fix takes one folder only");
+        }
+        if !folder.is_dir() {
+            bail!("{} is not a folder", folder.display());
+        }
+        return Ok(opts);
     }
     if opts.target.is_empty() {
         bail!("no target given - use a model name, a room URL, or a .m3u8 URL");
@@ -108,6 +120,7 @@ Usage:
   stripchat-recorder <model|room URL|.m3u8 URL> [options]
   stripchat-recorder --gui
   stripchat-recorder --check <target>
+  stripchat-recorder --fix DIR
 
 Options:
   -o, --out DIR             output folder (default: recordings)
@@ -122,6 +135,7 @@ Options:
       --connections N       parallel segment downloads per run (default: 6)
       --ffmpeg PATH         ffmpeg binary used for the remux
       --check               report status and exit (0 live, 3 offline, 4 advert)
+      --fix DIR             recover old .part files in DIR and exit
   -h, --help                show this help
   -V, --version             show the version
 ";
