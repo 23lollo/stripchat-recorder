@@ -77,6 +77,9 @@ const QUALITIES: [&str; 7] = [
 ];
 const MEDIA: [&str; 6] = ["mp4", "m4v", "ts", "mkv", "mov", "flv"];
 const MAX_JOBS: usize = 8;
+/// A recorder that writes nothing for this long is restarted.
+const WATCHDOG_IDLE: Duration = Duration::from_secs(180);
+const MAX_RESTARTS: u32 = 2;
 const KEEP_JOBS: usize = 24;
 const MAX_EVENTS: usize = 300;
 const RETRY_COOLDOWN: Duration = Duration::from_secs(45);
@@ -200,6 +203,8 @@ struct Job {
     tail: Vec<String>,
     tail_len: u64,
     stopping_at: Option<Instant>,
+    seen_at: Instant,
+    restarts: u32,
 }
 
 impl Job {
@@ -1736,6 +1741,8 @@ impl RecorderApp {
                     tail: Vec::new(),
                     tail_len: 0,
                     stopping_at: None,
+                    seen_at: Instant::now(),
+                    restarts: 0,
                 };
                 self.jobs.insert(0, job);
                 self.prune_jobs();
@@ -1983,6 +1990,7 @@ impl RecorderApp {
                 let tail = read_tail(&job.log_path, 96 * 1024);
                 job.tail = tail.lines().map(str::to_string).collect();
                 job.tail_len = size;
+                job.seen_at = Instant::now();
             }
             if let Some(child) = job.child.as_mut() {
                 match child.try_wait() {
@@ -2099,6 +2107,7 @@ impl RecorderApp {
             self.save_jobs();
         }
 
+        self.restart_stalled();
         self.guard_disk();
         self.poll_watches();
         self.drain_part_recovery();
@@ -2117,6 +2126,70 @@ impl RecorderApp {
         {
             self.refresh_totals();
             self.totals_at = Some(Instant::now());
+        }
+    }
+
+    /// Restart a recorder that is alive but has written nothing for a while.
+    fn restart_stalled(&mut self) {
+        let now = Instant::now();
+        let mut stalled: Vec<(String, String, bool, u32)> = Vec::new();
+        for job in &self.jobs {
+            if !job.alive()
+                || job.child.is_none()
+                || job.status == Status::Stopping
+                || now.duration_since(job.seen_at) < WATCHDOG_IDLE
+            {
+                continue;
+            }
+            stalled.push((
+                job.id.clone(),
+                job.target.clone(),
+                job.auto,
+                job.restarts,
+            ));
+        }
+        for (id, target, auto, restarts) in stalled {
+            if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                if let Some(mut child) = job.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                job.status = Status::Ended;
+                job.ended_ms = Some(now_ms());
+                job.note = if restarts >= MAX_RESTARTS {
+                    "no new data, restarts used up".into()
+                } else {
+                    "no new data, restarted".into()
+                };
+            }
+            if restarts >= MAX_RESTARTS {
+                if let Some(watch) = self.watch_mut_for_target(&target) {
+                    watch.auto = false;
+                }
+                self.save_watches();
+                self.event(
+                    EventLevel::Error,
+                    format!(
+                        "{target}: no new data for {} minutes after {MAX_RESTARTS} restarts; auto record off.",
+                        WATCHDOG_IDLE.as_secs() / 60
+                    ),
+                );
+                continue;
+            }
+            self.event(
+                EventLevel::Warn,
+                format!(
+                    "{target}: no new data for {} minutes, restarting ({} of {MAX_RESTARTS}).",
+                    WATCHDOG_IDLE.as_secs() / 60,
+                    restarts + 1
+                ),
+            );
+            self.start_watch_recording(&target, auto);
+            if let Some(job) = self.jobs.first_mut() {
+                if job.target == target && job.status.active() {
+                    job.restarts = restarts + 1;
+                }
+            }
         }
     }
 
@@ -2409,6 +2482,8 @@ impl RecorderApp {
                 tail: tail.lines().map(str::to_string).collect(),
                 tail_len,
                 stopping_at: None,
+                seen_at: Instant::now(),
+                restarts: 0,
             });
         }
         self.jobs.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));

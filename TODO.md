@@ -10,16 +10,17 @@ Release 3.0.0 is published. These items go into the next release.
 - Disk space guard: **Keep free** stops the recordings and refuses new ones,
   also on a model's own disk. Off by default, so it never stops a recording
   unless the user sets it.
+- Watchdog: a recorder that writes nothing for three minutes restarts, up to
+  twice, then auto record turns off.
 
 ## Next
 
-1. Watchdog: restart a recorder that is alive but writes nothing for N seconds.
-2. Retention per model: keep the last N files, or X days/GB.
-3. `--fix` in the CLI: recover `.part` files in any folder.
-4. Update check against the latest release.
-5. Library: local index (SQLite) with search and thumbnails.
-6. Windows installer.
-7. Builds for macOS and Linux.
+1. Retention per model: keep the last N files, or X days/GB.
+2. `--fix` in the CLI: recover `.part` files in any folder.
+3. Update check against the latest release.
+4. Library: local index (SQLite) with search and thumbnails.
+5. Windows installer.
+6. Builds for macOS and Linux.
 
 ## Code signing
 

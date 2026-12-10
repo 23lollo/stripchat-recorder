@@ -132,6 +132,10 @@ looks for old `.part` files every minute and converts them to MP4 with ffmpeg
 Settings are also reachable while a recording runs; they apply to new
 recordings.
 
+A recorder that stays alive but writes nothing for three minutes is killed and
+started again, at most twice; after that auto record turns off and the activity
+panel says why.
+
 A followed model with auto record on is started again after a short cooldown,
 also after a failed start such as an advert loop. A run stopped by **Max
 recording** is the exception: auto record turns off.
