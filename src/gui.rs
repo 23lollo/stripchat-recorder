@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::api::{self, ModelInfo};
 use crate::options::Options;
@@ -270,11 +271,13 @@ struct LibraryEntry {
 struct ThumbJob {
     key: String,
     video: PathBuf,
+    modified_ms: u64,
+    cache: PathBuf,
 }
 
 struct Thumb {
     key: String,
-    image: Option<([usize; 2], Vec<u8>)>,
+    image: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -563,10 +566,18 @@ impl RecorderApp {
         let (thumb_done, thumb_rx) = mpsc::channel::<Thumb>();
         std::thread::spawn(move || {
             while let Ok(job) = thumb_jobs.recv() {
-                let thumb = Thumb {
-                    key: job.key,
-                    image: make_thumb(&job.video),
-                };
+                let ThumbJob {
+                    key,
+                    video,
+                    modified_ms,
+                    cache,
+                } = job;
+                let image = load_thumb(&cache, modified_ms).or_else(|| {
+                    let image = make_thumb(&video)?;
+                    save_thumb(&cache, modified_ms, &image);
+                    Some(image)
+                });
+                let thumb = Thumb { key, image };
                 if thumb_done.send(thumb).is_err() {
                     break;
                 }
@@ -2467,6 +2478,7 @@ impl RecorderApp {
         }
         self.library_scanned_at = Some(Instant::now());
         let folders = self.library_folders();
+        let thumbs_dir = self.state.join("thumbs");
         let (tx, rx) = mpsc::channel();
         self.library_scan = Some(rx);
         std::thread::spawn(move || {
@@ -2480,6 +2492,7 @@ impl RecorderApp {
                 .map(|(path, modified, bytes)| library_entry(path, bytes, since_ms(modified)))
                 .collect();
             entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+            prune_thumbs(&thumbs_dir, &entries);
             let _ = tx.send(entries);
         });
     }
@@ -2522,8 +2535,11 @@ impl RecorderApp {
             };
             self.thumb_pending.remove(&thumb.key);
             match thumb.image {
-                Some((size, rgba)) => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                Some(rgba) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [THUMB_WIDTH, THUMB_HEIGHT],
+                        &rgba,
+                    );
                     let texture =
                         ctx.load_texture(thumb.key.clone(), image, egui::TextureOptions::LINEAR);
                     self.thumbs.insert(thumb.key, texture);
@@ -2606,6 +2622,7 @@ impl RecorderApp {
             );
         }
         let library = &self.library;
+        let thumbs_dir = self.state.join("thumbs");
         let thumbs = &self.thumbs;
         let pending = &self.thumb_pending;
         let failed = &self.thumb_failed;
@@ -2659,7 +2676,7 @@ impl RecorderApp {
                                 entry.model.as_str()
                             };
                             let duration = if entry.duration_ms > 0 {
-                                fmt_duration_ms(entry.duration_ms)
+                                fmt_duration_ms(entry.duration_ms + 500)
                             } else {
                                 "-".to_string()
                             };
@@ -2696,6 +2713,8 @@ impl RecorderApp {
                         requests.push(ThumbJob {
                             key,
                             video: PathBuf::from(&entry.path),
+                            modified_ms: entry.modified_ms,
+                            cache: thumbs_dir.join(thumb_name(&entry.path)),
                         });
                     }
                 }
@@ -3557,10 +3576,13 @@ fn other_instance(lock: &Path) -> Option<u32> {
     (pid != std::process::id() && pid_alive(pid)).then_some(pid)
 }
 
+const THUMB_WIDTH: usize = 128;
+const THUMB_HEIGHT: usize = 72;
+const TS_PACKET: usize = 188;
+const TS_WINDOW: u64 = 2 * 1024 * 1024;
+
 /// Grab one frame with ffmpeg as raw RGBA. Runs in its own thread.
-fn make_thumb(video: &Path) -> Option<([usize; 2], Vec<u8>)> {
-    const WIDTH: usize = 128;
-    const HEIGHT: usize = 72;
+fn make_thumb(video: &Path) -> Option<Vec<u8>> {
     let mut command = Command::new("ffmpeg");
     command
         .args(["-v", "error", "-ss", "2", "-i"])
@@ -3579,10 +3601,59 @@ fn make_thumb(video: &Path) -> Option<([usize; 2], Vec<u8>)> {
         command.creation_flags(0x0800_0000);
     }
     let output = command.output().ok()?;
-    if output.stdout.len() != WIDTH * HEIGHT * 4 {
+    if output.stdout.len() != THUMB_WIDTH * THUMB_HEIGHT * 4 {
         return None;
     }
-    Some(([WIDTH, HEIGHT], output.stdout))
+    Some(output.stdout)
+}
+
+/// One cache file per video path; the header tells if it fits the current file.
+fn thumb_name(path: &str) -> String {
+    let digest = Sha256::digest(path.as_bytes());
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{hex}.thumb")
+}
+
+fn load_thumb(path: &Path, modified_ms: u64) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
+    if data.len() != 8 + THUMB_WIDTH * THUMB_HEIGHT * 4 {
+        return None;
+    }
+    let stamp = u64::from_le_bytes(data[..8].try_into().ok()?);
+    if stamp != modified_ms {
+        return None;
+    }
+    Some(data[8..].to_vec())
+}
+
+fn save_thumb(path: &Path, modified_ms: u64, rgba: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut data = Vec::with_capacity(8 + rgba.len());
+    data.extend_from_slice(&modified_ms.to_le_bytes());
+    data.extend_from_slice(rgba);
+    let _ = fs::write(path, data);
+}
+
+/// Remove cached frames of files that are no longer in the library.
+fn prune_thumbs(dir: &Path, entries: &[LibraryEntry]) {
+    let Ok(reader) = fs::read_dir(dir) else {
+        return;
+    };
+    let keep: HashSet<String> = entries
+        .iter()
+        .map(|entry| thumb_name(&entry.path))
+        .collect();
+    for file in reader.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".thumb") && !keep.contains(&name) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 /// Keep only the outermost folders, so a file is never scanned twice.
@@ -3611,16 +3682,12 @@ fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
         .filter(|start| modified_ms > *start)
         .map(|start| modified_ms - start)
         .unwrap_or(0);
-    let is_mp4 = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["mp4", "m4v", "mov"]
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        });
+    let is_mp4 = ext_is(&path, &["mp4", "m4v", "mov"]);
+    let is_ts = ext_is(&path, &["ts"]);
     let duration_ms = if is_mp4 {
         mp4_duration_ms(&path)
+    } else if is_ts {
+        ts_duration_ms(&path)
     } else {
         None
     }
@@ -3635,12 +3702,15 @@ fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
     }
 }
 
-/// A `.ts` that still has its `.mp4` twin is the same recording.
-fn is_ts_twin(path: &Path) -> bool {
+fn ext_is(path: &Path, known: &[&str]) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
-        && path.with_extension("mp4").is_file()
+        .is_some_and(|ext| known.iter().any(|name| ext.eq_ignore_ascii_case(name)))
+}
+
+/// A `.ts` that still has its `.mp4` twin is the same recording.
+fn is_ts_twin(path: &Path) -> bool {
+    ext_is(path, &["ts"]) && path.with_extension("mp4").is_file()
 }
 
 /// Length in milliseconds from the `mvhd` box of an MP4/MOV file.
@@ -3708,6 +3778,107 @@ fn mvhd_duration_ms(moov: &[u8]) -> Option<u64> {
         offset += size;
     }
     None
+}
+
+/// Length of a transport stream from the PTS of its first and last packets.
+fn ts_duration_ms(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < (TS_PACKET * 2) as u64 {
+        return None;
+    }
+    let head = read_window(&mut file, 0, TS_WINDOW.min(len) as usize);
+    let mut streams: HashMap<u32, (u32, u64, u64)> = HashMap::new();
+    scan_pts(&head, &mut |pts, pid| {
+        let entry = streams.entry(pid).or_insert((0, pts, pts));
+        entry.0 += 1;
+        entry.1 = entry.1.min(pts);
+        entry.2 = entry.2.max(pts);
+    });
+    let (pid, start, mut end) = streams
+        .iter()
+        .max_by_key(|(_, (count, start, end))| (*count, end - start))
+        .map(|(pid, (_, start, end))| (*pid, *start, *end))?;
+    if len > TS_WINDOW {
+        let tail = read_window(&mut file, len - TS_WINDOW, TS_WINDOW as usize);
+        scan_pts(&tail, &mut |pts, packet_pid| {
+            if packet_pid == pid {
+                end = end.max(pts);
+            }
+        });
+    }
+    let delta = end.wrapping_sub(start) & 0x1FFF_FFFF;
+    let ms = delta / 90;
+    if ms == 0 || ms > 24 * 3600 * 1000 {
+        return None;
+    }
+    Some(ms)
+}
+
+fn read_window(file: &mut File, start: u64, len: usize) -> Vec<u8> {
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut data = vec![0u8; len];
+    let mut got = 0usize;
+    while got < data.len() {
+        let Ok(read) = file.read(&mut data[got..]) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        got += read;
+    }
+    data.truncate(got);
+    data
+}
+
+/// Call `visit` for every packet that carries a PTS, in file order.
+fn scan_pts(data: &[u8], visit: &mut impl FnMut(u64, u32)) {
+    let mut offset = 0usize;
+    while offset + TS_PACKET * 2 <= data.len()
+        && !(data[offset] == 0x47 && data[offset + TS_PACKET] == 0x47)
+    {
+        offset += 1;
+    }
+    while offset + TS_PACKET <= data.len() {
+        if data[offset] == 0x47 {
+            if let Some((pts, pid)) = packet_pts(&data[offset..offset + TS_PACKET]) {
+                visit(pts, pid);
+            }
+        }
+        offset += TS_PACKET;
+    }
+}
+
+fn packet_pts(packet: &[u8]) -> Option<(u64, u32)> {
+    if packet.len() < TS_PACKET || packet[0] != 0x47 || packet[1] & 0x40 == 0 {
+        return None;
+    }
+    let pid = (((packet[1] & 0x1F) as u32) << 8) | packet[2] as u32;
+    if pid == 0x1FFF {
+        return None;
+    }
+    let afc = (packet[3] >> 4) & 0x03;
+    let mut payload = 4usize;
+    if afc & 0x02 != 0 {
+        payload = 5 + packet[4] as usize;
+    }
+    if afc & 0x01 == 0 || payload + 14 > TS_PACKET {
+        return None;
+    }
+    let pes = &packet[payload..];
+    if pes[0] != 0 || pes[1] != 0 || pes[2] != 1 || pes[7] & 0x80 == 0 {
+        return None;
+    }
+    let p = &pes[9..14];
+    let pts = (((p[0] >> 1) as u64 & 0x07) << 30)
+        | ((p[1] as u64) << 22)
+        | (((p[2] >> 1) as u64) << 15)
+        | ((p[3] as u64) << 7)
+        | ((p[4] >> 1) as u64);
+    Some((pts, pid))
 }
 
 fn library_matches(entry: &LibraryEntry, query: &str) -> bool {
@@ -4030,6 +4201,88 @@ mod tests {
         assert_eq!(entry.model, "alice");
         assert_eq!(entry.name, "alice_20261210_100000_000.mp4");
         assert!(entry.duration_ms > 0);
+    }
+
+    fn ts_packet(pid: u16, pts: u64) -> [u8; 188] {
+        let mut packet = [0xFFu8; 188];
+        packet[0] = 0x47;
+        packet[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+        packet[2] = pid as u8;
+        packet[3] = 0x10;
+        let pes = &mut packet[4..];
+        pes[0] = 0;
+        pes[1] = 0;
+        pes[2] = 1;
+        pes[3] = 0xE0;
+        pes[4] = 0;
+        pes[5] = 0;
+        pes[6] = 0x80;
+        pes[7] = 0x80;
+        pes[8] = 5;
+        pes[9] = 0x21 | (((pts >> 30) as u8 & 0x07) << 1);
+        pes[10] = (pts >> 22) as u8;
+        pes[11] = (((pts >> 15) as u8) << 1) | 1;
+        pes[12] = (pts >> 7) as u8;
+        pes[13] = ((pts as u8) << 1) | 1;
+        packet
+    }
+
+    #[test]
+    fn caches_a_thumbnail_and_drops_it_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("stripchat-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let cache = dir.join("a.thumb");
+        let mut rgba = vec![0u8; super::THUMB_WIDTH * super::THUMB_HEIGHT * 4];
+        rgba[0] = 7;
+        super::save_thumb(&cache, 111, &rgba);
+        assert_eq!(super::load_thumb(&cache, 111), Some(rgba));
+        assert_eq!(super::load_thumb(&cache, 222), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_thumbnails_of_missing_files() {
+        let dir = std::env::temp_dir().join(format!("stripchat-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let entry = super::library_entry(
+            std::path::PathBuf::from("recordings/alice/a.mp4"),
+            1,
+            2,
+        );
+        let keep = super::thumb_name(&entry.path);
+        std::fs::write(dir.join(&keep), b"x").expect("write keep");
+        std::fs::write(dir.join("old.thumb"), b"x").expect("write old");
+        super::prune_thumbs(&dir, &[entry]);
+        assert!(dir.join(&keep).exists());
+        assert!(!dir.join("old.thumb").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_ts_duration_instead_of_the_mtime_estimate() {
+        let dir = std::env::temp_dir().join(format!("stripchat-ts-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let path = dir.join("alice_20200101_000000_000.ts");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&ts_packet(256, 0));
+        bytes.extend_from_slice(&ts_packet(256, 90_000));
+        std::fs::write(&path, &bytes).expect("write ts");
+        let entry = super::library_entry(path, bytes.len() as u64, super::now_ms());
+        assert_eq!(entry.duration_ms, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_duration_from_ts_packets() {
+        let dir = std::env::temp_dir().join(format!("stripchat-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let path = dir.join("a.ts");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&ts_packet(256, 0));
+        bytes.extend_from_slice(&ts_packet(256, 90_000));
+        std::fs::write(&path, &bytes).expect("write ts");
+        assert_eq!(super::ts_duration_ms(&path), Some(1000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
