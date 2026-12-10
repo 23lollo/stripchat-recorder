@@ -13,7 +13,8 @@ Release 3.0.0 is published. These items go into the next release.
 - Watchdog: a recorder that writes nothing for three minutes restarts, up to
   twice, then auto record turns off. The restarted run counts the time already
   recorded: the limit is measured from the start of the session, also when a
-  recorder ends on its own and starts again within five minutes.
+  recorder stops with an error and starts again within five minutes. A normal
+  end or an offline model starts from zero.
 - Retention per model: **Keep files** (newest N) and **Delete older** (X days).
   Checked after each recording and every five minutes.
 

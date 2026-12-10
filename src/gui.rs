@@ -2012,8 +2012,8 @@ impl RecorderApp {
         }
     }
 
-    /// Keep the current session when a recorder ends on its own and starts
-    /// again right away. A stop by the user or by an offline model clears it.
+    /// Keep the session only when the recorder ended in an unexpected way.
+    /// A normal finish, an offline model or a stop by the user starts from zero.
     fn resume_session(&self, username: &str) -> Option<(f64, u64)> {
         let key = target_key(username);
         let end = now_ms();
@@ -2022,7 +2022,7 @@ impl RecorderApp {
             .filter(|job| target_key(&job.target) == key)
             .find(|job| {
                 job.max_minutes > 0.0
-                    && job.status != Status::Stopped
+                    && matches!(job.status, Status::Error | Status::Ended)
                     && job
                         .ended_ms
                         .is_some_and(|ended| end.saturating_sub(ended) < 300_000)

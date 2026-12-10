@@ -141,8 +141,9 @@ A recorder that stays alive but writes nothing for three minutes is killed and
 started again, at most twice; after that auto record turns off and the activity
 panel says why. The new run counts from the start of the session, so the time
 already recorded is part of **Max recording** and a restart does not extend the
-limit. The same happens when a recorder ends on its own and starts again within
-five minutes.
+limit. The same happens when a recorder stops with an error and starts again
+within five minutes; after a normal end or an offline model the next recording
+starts from zero.
 
 A followed model with auto record on is started again after a short cooldown,
 also after a failed start such as an advert loop. A run stopped by **Max
