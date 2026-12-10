@@ -18,14 +18,15 @@ Release 3.0.0 is published. These items go into the next release.
 - Retention per model: **Keep files** (newest N) and **Delete older** (X days).
   Checked after each recording and every five minutes.
 - `--fix DIR` in the CLI: recovers old `.part` files in any folder with the same
-  code as the window, and prints a summary.
+  code as the window, and prints a summary. `--ffmpeg` picks the binary.
+- Update check: the window compares its version with the latest GitHub release
+  in the background and shows a banner with Open release and Dismiss.
 
 ## Next
 
-1. Update check against the latest release.
-2. Library: local index (SQLite) with search and thumbnails.
-3. Windows installer.
-4. Builds for macOS and Linux.
+1. Library: local index (SQLite) with search and thumbnails.
+2. Windows installer.
+3. Builds for macOS and Linux.
 
 ## Code signing
 

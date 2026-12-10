@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use stripchat_recorder::{api, gui, hls, log, options, parts, record};
+use stripchat_recorder::{api, gui, hls, log, options, parts, record, VERSION};
 
 use options::Options;
 
@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         return ExitCode::from(gui::run() as u8);
     }
     if args.iter().any(|arg| arg == "-V" || arg == "--version") {
-        println!("stripchat-recorder 3.0.0");
+        println!("stripchat-recorder {VERSION}");
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
@@ -54,7 +54,9 @@ fn main() -> ExitCode {
 }
 
 async fn cli_run(opts: Options) -> Result<u8> {
-    log::line("stripchat-recorder 3.0.0 - record only streams you have the right to record.");
+    log::line(&format!(
+        "stripchat-recorder {VERSION} - record only streams you have the right to record."
+    ));
     loop {
         if stop_file_exists() {
             log::line("stop file found - exiting");

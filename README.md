@@ -140,6 +140,11 @@ does the same on demand with `stripchat-recorder --fix DIR`, also on another
 folder, and prints a summary at the end. `--ffmpeg PATH` picks the binary, so
 `--fix` works where ffmpeg is not on PATH.
 
+At startup the window asks GitHub for the latest release. When a newer one
+exists, a small banner shows **Open release** and **Dismiss**; a dismissed
+version stays hidden until the next one. A failed check, for example offline,
+stays quiet.
+
 Settings are also reachable while a recording runs; they apply to new
 recordings.
 

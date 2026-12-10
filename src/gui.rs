@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{self, ModelInfo};
 use crate::options::Options;
 use crate::parts::{collect_parts, finish_part};
+use crate::VERSION;
 use crate::record::MAX_MARKER;
 
 const ACCENT: Color32 = Color32::from_rgb(225, 29, 72);
@@ -370,6 +371,15 @@ struct Prefs {
     dark: Option<bool>,
     #[serde(rename = "activityOpen", alias = "activity_open")]
     activity_open: Option<bool>,
+    #[serde(rename = "updateDismissed", alias = "update_dismissed")]
+    update_dismissed: Option<String>,
+}
+
+/// A newer release found on GitHub.
+#[derive(Clone)]
+struct UpdateInfo {
+    version: String,
+    url: String,
 }
 
 #[derive(Clone)]
@@ -489,6 +499,10 @@ struct RecorderApp {
     part_rx: Option<Receiver<String>>,
     parts_again: bool,
     parts_at: Option<Instant>,
+    update_rx: Option<Receiver<Option<UpdateInfo>>>,
+    update: Option<UpdateInfo>,
+    update_checked_at: Option<Instant>,
+    dismissed_update: Option<String>,
     retention_at: Option<Instant>,
     closing_at: Option<Instant>,
     watch_totals: HashMap<String, ModelTotals>,
@@ -534,6 +548,10 @@ impl RecorderApp {
             part_rx: None,
             parts_again: false,
             parts_at: None,
+            update_rx: None,
+            update: None,
+            update_checked_at: None,
+            dismissed_update: None,
             retention_at: None,
             closing_at: None,
             watch_totals: HashMap::new(),
@@ -2245,6 +2263,7 @@ impl RecorderApp {
         }
 
         self.poll_watches();
+        self.check_updates();
         self.drain_part_recovery();
 
         if self
@@ -2337,6 +2356,32 @@ impl RecorderApp {
                     job.restarts = restarts + 1;
                 }
             }
+        }
+    }
+
+    /// Ask GitHub once per start, in the background, for a newer release.
+    fn check_updates(&mut self) {
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.update_rx = None;
+                    if let Some(info) = info.filter(|info| is_newer(&info.version, VERSION)) {
+                        if self.dismissed_update.as_deref() != Some(info.version.as_str()) {
+                            self.update = Some(info);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.update_rx = None,
+            }
+        }
+        if self.update_rx.is_none() && self.update_checked_at.is_none() {
+            self.update_checked_at = Some(Instant::now());
+            let (tx, rx) = mpsc::channel();
+            self.update_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(latest_release());
+            });
         }
     }
 
@@ -2542,6 +2587,7 @@ impl RecorderApp {
         self.max_minutes = prefs.max_minutes.unwrap_or(self.max_minutes).max(0.0);
         self.keep_free_gb = prefs.keep_free.unwrap_or(self.keep_free_gb).max(0.0);
         self.stop_offline = prefs.stop_offline.unwrap_or(true);
+        self.dismissed_update = prefs.update_dismissed;
         self.monitoring = prefs.monitoring.unwrap_or(true);
         self.dark = prefs.dark.unwrap_or(false);
         self.activity_open = prefs.activity_open.unwrap_or(true);
@@ -2562,6 +2608,7 @@ impl RecorderApp {
             stop_offline: Some(self.stop_offline),
             dark: Some(self.dark),
             activity_open: Some(self.activity_open),
+            update_dismissed: self.dismissed_update.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&prefs) {
             let _ = fs::write(&self.prefs_file, text);
@@ -2831,6 +2878,36 @@ impl eframe::App for RecorderApp {
         let recordings_word = if active == 1 { "recording" } else { "recordings" };
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
+        if let Some(update) = self.update.clone() {
+            egui::Panel::top("update_notice").show(ui, |ui| {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Version {} is available.", update.version))
+                            .small()
+                            .color(pal.ok),
+                    );
+                    if ui.small_button("Open release").clicked() {
+                        let _ = open::that(&update.url);
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .small_button("Dismiss")
+                                .on_hover_text("Hide this notice for this version.")
+                                .clicked()
+                            {
+                                self.dismissed_update = Some(update.version.clone());
+                                self.update = None;
+                                self.save_prefs();
+                            }
+                        },
+                    );
+                });
+                ui.add_space(3.0);
+            });
+        }
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
@@ -2924,6 +3001,52 @@ impl eframe::App for RecorderApp {
         });
         ui.ctx().request_repaint_after(Duration::from_millis(600));
     }
+}
+
+/// The latest public release, or `None` when offline or on an error.
+fn latest_release() -> Option<UpdateInfo> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .ok()?;
+        let response = client
+            .get("https://api.github.com/repos/23lollo/stripchat-recorder/releases/latest")
+            .header("User-Agent", "stripchat-recorder")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let text = response.text().await.ok()?;
+        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let tag = json.get("tag_name")?.as_str()?;
+        let url = json.get("html_url")?.as_str()?;
+        Some(UpdateInfo {
+            version: tag.trim_start_matches('v').to_string(),
+            url: url.to_string(),
+        })
+    })
+}
+
+fn version_parts(text: &str) -> Vec<u32> {
+    text.trim_start_matches('v')
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+fn is_newer(remote: &str, local: &str) -> bool {
+    version_parts(remote) > version_parts(local)
 }
 
 fn poll_targets(targets: Vec<(String, Option<u64>)>) -> Result<PollResult, String> {
@@ -3393,12 +3516,21 @@ fn target_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_start_ms, fmt_minutes, hit_max, human_time, minutes_arg, safe_name, target_key,
-        Session,
+        file_start_ms, fmt_minutes, hit_max, human_time, is_newer, minutes_arg, safe_name,
+        target_key, Session,
     };
     use crate::record::MAX_MARKER;
     use chrono::TimeZone;
     use std::path::Path;
+
+    #[test]
+    fn compares_versions() {
+        assert!(is_newer("3.1.0", "3.0.0"));
+        assert!(is_newer("v3.0.1", "3.0.0"));
+        assert!(is_newer("4.0", "3.9.9"));
+        assert!(!is_newer("3.0.0", "3.0.0"));
+        assert!(!is_newer("2.9.9", "3.0.0"));
+    }
 
     #[test]
     fn counts_the_time_left_in_a_session() {
