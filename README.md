@@ -108,9 +108,10 @@ The gear in the header opens **Settings**. It holds the save folder with
 length, the split interval, Remux to MP4, Keep `.ts` and Stop when offline.
 **Max recording** stops the run after that time and turns auto record off, so
 it does not start again; 0 means no limit. **Split every** starts a new file
-after that time; 0 keeps one file. **Keep free** stops a recording when the
-disk of its folder has less free space than that, and refuses to start a new
-one, also when a model saves to another disk; 0 turns it off. Click **Apply** to save. A theme switch
+after that time; 0 keeps one file. **Keep free** is off by default; 0 keeps it off. When you
+set a size, it stops a recording as soon as the disk of its folder has less
+free space than that, and refuses to start a new one, also when a model saves
+to another disk. Click **Apply** to save. A theme switch
 in the header toggles light and dark; the choice is saved in `.ui/gui.json` and
 restored on the next start. The activity panel can be hidden and stays hidden.
 **Start monitoring** checks the followed models every interval in Settings;

@@ -495,7 +495,7 @@ impl RecorderApp {
             poll: 60,
             segment: 0.0,
             max_minutes: 0.0,
-            keep_free_gb: 5.0,
+            keep_free_gb: 0.0,
             ffmpeg_ready: false,
             error: String::new(),
             totals_at: None,
@@ -865,8 +865,8 @@ impl RecorderApp {
                                     .suffix(" GB")
                                     .max_decimals(1),
                             );
-                            ui.label("0 = off").on_hover_text(
-                                "Stop the recordings when the disk of their folder is this full.",
+                            ui.label("0 = off, default").on_hover_text(
+                                "Stop the recordings when the disk of their folder is this full. Off until you set it.",
                             );
                         });
                         ui.end_row();

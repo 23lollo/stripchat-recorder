@@ -7,7 +7,9 @@ Release 3.0.0 is published. These items go into the next release.
 
 - Review fixes in `src/gui.rs`: idle check before the size of a `.part`, model
   draft rebuilt after Apply, one draft per page, close waits for the recovery.
-- Disk space guard: **Keep free** stops the recordings and refuses new ones.
+- Disk space guard: **Keep free** stops the recordings and refuses new ones,
+  also on a model's own disk. Off by default, so it never stops a recording
+  unless the user sets it.
 
 ## Next
 
