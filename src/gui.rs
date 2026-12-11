@@ -2576,12 +2576,11 @@ impl RecorderApp {
             for folder in &folders {
                 collect_recordings(folder, 0, &mut files);
             }
-            let mut entries: Vec<LibraryEntry> = files
+            let entries: Vec<LibraryEntry> = files
                 .into_iter()
                 .filter(|(path, _, _)| !is_ts_twin(path))
                 .map(|(path, modified, bytes)| library_entry(path, bytes, since_ms(modified)))
                 .collect();
-            entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
             prune_thumbs(&thumbs_dir, &entries);
             let _ = tx.send(entries);
         });
@@ -2933,12 +2932,7 @@ impl RecorderApp {
             self.library_confirm_delete = false;
         }
         if select_all {
-            let chosen: Vec<String> = self
-                .library
-                .iter()
-                .filter(|entry| library_visible(entry, &query, model.as_deref(), cutoff))
-                .map(|entry| entry.path.clone())
-                .collect();
+            let chosen: Vec<String> = rows.iter().map(|entry| entry.path.clone()).collect();
             self.library_selected.extend(chosen);
             self.library_confirm_delete = false;
         }
@@ -4177,7 +4171,7 @@ fn sort_library(rows: &mut [&LibraryEntry], sort: LibrarySort) {
         LibrarySort::Smallest => rows.sort_by_key(|entry| entry.bytes),
         LibrarySort::Longest => rows.sort_by_key(|entry| Reverse(entry.duration_ms)),
         LibrarySort::Shortest => rows.sort_by_key(|entry| entry.duration_ms),
-        LibrarySort::Name => rows.sort_by_key(|entry| entry.name.to_lowercase()),
+        LibrarySort::Name => rows.sort_by_cached_key(|entry| entry.name.to_lowercase()),
     }
 }
 
@@ -4537,7 +4531,7 @@ mod tests {
     use super::{
         file_start_ms, fmt_minutes, hit_max, human_time, is_newer, library_entry, library_matches,
         library_models, library_visible, minutes_arg, safe_name, scan_roots, sort_library, target_key,
-        LibraryEntry, LibrarySort, Session,
+        LibraryDate, LibraryEntry, LibrarySort, Session,
     };
     use crate::record::MAX_MARKER;
     use chrono::TimeZone;
@@ -4646,6 +4640,31 @@ mod tests {
     }
 
     #[test]
+    fn deletes_the_mp4_twin_of_a_selected_ts() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stripchat-delete-ts-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let ts = dir.join("rec.ts");
+        let mp4 = dir.join("rec.mp4");
+        std::fs::write(&ts, b"ts").expect("write ts");
+        std::fs::write(&mp4, b"mp4").expect("write mp4");
+        let selected = vec![ts.to_string_lossy().into_owned()];
+        let (summary, gone) = super::delete_library_files(&selected);
+        assert!(!ts.exists(), "the ts is gone");
+        assert!(!mp4.exists(), "the mp4 twin is gone");
+        assert_eq!(summary.removed, 2);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(gone.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn filters_the_library_by_model_date_and_query() {
         let a = sample_entry("a.mp4", "alice", 10, 1_000, 500);
         let b = sample_entry("b.mp4", "bob", 30, 3_000, 100);
@@ -4656,10 +4675,78 @@ mod tests {
             .filter(|entry| library_visible(entry, "", Some("alice"), None))
             .collect();
         assert_eq!(alice.len(), 2);
+        let upper: Vec<&LibraryEntry> = entries
+            .iter()
+            .filter(|entry| library_visible(entry, "", Some("ALICE"), None))
+            .collect();
+        assert_eq!(upper.len(), 2);
         assert!(library_visible(&entries[0], "a.mp4", None, None));
         assert!(library_visible(&entries[0], "", None, Some(1_000)));
         assert!(!library_visible(&entries[0], "", None, Some(1_001)));
         assert_eq!(library_models(&entries), vec!["alice", "bob"]);
+        let mixed = [
+            sample_entry("x.mp4", "Alice", 1, 1, 1),
+            sample_entry("y.mp4", "alice", 1, 1, 1),
+            sample_entry("z.mp4", "bob", 1, 1, 1),
+        ];
+        assert_eq!(library_models(&mixed), vec!["Alice", "bob"]);
+    }
+
+    #[test]
+    fn cuts_the_library_by_date() {
+        let now = chrono::Local
+            .with_ymd_and_hms(2027, 1, 10, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(LibraryDate::Any.cutoff(now), None);
+        let today = LibraryDate::Today.cutoff(now).expect("today cutoff");
+        assert!(today <= now);
+        assert!(today > now - 86_400_000);
+        assert_eq!(LibraryDate::Week.cutoff(now), Some(now - 7 * 86_400_000));
+        assert_eq!(LibraryDate::Month.cutoff(now), Some(now - 30 * 86_400_000));
+        assert_eq!(LibraryDate::Year.cutoff(now), Some(now - 365 * 86_400_000));
+    }
+
+    #[test]
+    fn treats_a_ts_with_an_mp4_twin_as_the_same_recording() {
+        let dir = std::env::temp_dir().join(format!("stripchat-twin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let ts = dir.join("a.ts");
+        std::fs::write(&ts, b"ts").expect("write ts");
+        assert!(!super::is_ts_twin(&ts));
+        std::fs::write(dir.join("a.mp4"), b"mp4").expect("write mp4");
+        assert!(super::is_ts_twin(&ts));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reports_a_file_that_cannot_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stripchat-locked-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let path = dir.join("locked.mp4");
+        std::fs::write(&path, b"data").expect("write mp4");
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("open mp4");
+        let selected = vec![path.to_string_lossy().into_owned()];
+        let (summary, gone) = super::delete_library_files(&selected);
+        assert_eq!(summary.removed, 0);
+        assert_eq!(summary.failed, 1);
+        assert!(gone.is_empty());
+        assert!(path.exists());
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4676,7 +4763,9 @@ mod tests {
         assert_eq!(names(LibrarySort::Newest), vec!["b.mp4", "c.mp4", "a.mp4"]);
         assert_eq!(names(LibrarySort::Oldest), vec!["a.mp4", "c.mp4", "b.mp4"]);
         assert_eq!(names(LibrarySort::Largest), vec!["b.mp4", "c.mp4", "a.mp4"]);
+        assert_eq!(names(LibrarySort::Smallest), vec!["a.mp4", "c.mp4", "b.mp4"]);
         assert_eq!(names(LibrarySort::Longest), vec!["c.mp4", "a.mp4", "b.mp4"]);
+        assert_eq!(names(LibrarySort::Shortest), vec!["b.mp4", "a.mp4", "c.mp4"]);
         assert_eq!(names(LibrarySort::Name), vec!["a.mp4", "b.mp4", "c.mp4"]);
     }
 

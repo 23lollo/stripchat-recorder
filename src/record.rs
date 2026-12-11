@@ -442,7 +442,8 @@ fn sanitize(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::retry_delay;
+    use super::{load_playlist, pause, retry_delay};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn grows_the_retry_pause_up_to_the_cap() {
@@ -452,5 +453,44 @@ mod tests {
         assert_eq!(retry_delay(4), 16.0);
         assert_eq!(retry_delay(5), 30.0);
         assert_eq!(retry_delay(60), 30.0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_request_ends_a_retry_pause() {
+        let stop = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert!(!pause(&stop, None, 30.0).await);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_stop_file_ends_a_retry_pause() {
+        let dir = std::env::temp_dir().join(format!("stripchat-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let file = dir.join("stop");
+        std::fs::write(&file, b"1").expect("write stop");
+        let stop = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        assert!(!pause(&stop, file.to_str(), 30.0).await);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_a_local_playlist_only_when_it_is_one() {
+        let dir = std::env::temp_dir().join(format!("stripchat-playlist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let good = dir.join("good.m3u8");
+        std::fs::write(&good, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n").expect("write good");
+        let bad = dir.join("bad.m3u8");
+        std::fs::write(&bad, "not a playlist").expect("write bad");
+        let client = reqwest::Client::new();
+        assert!(load_playlist(&client, good.to_str().expect("path"))
+            .await
+            .is_some());
+        assert!(load_playlist(&client, bad.to_str().expect("path"))
+            .await
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

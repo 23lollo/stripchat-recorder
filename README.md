@@ -41,6 +41,9 @@ The workflow checks that the tag and the version agree, then creates the
 release with `stripchat-recorder.exe`, `stripchat-ui.exe` and the zip of both.
 A rerun fills the existing release instead of making a second one.
 
+You can also run it by hand from Actions → Build and test → Run workflow. A
+manual run on `main` tests, builds and zips, but it does not publish a release.
+
 ## Command line
 
 ```bash
