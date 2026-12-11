@@ -60,14 +60,14 @@ pub fn collect_parts(dir: &Path, depth: usize, protected: &[PathBuf], out: &mut 
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if protected.iter().any(|folder| path.starts_with(folder)) {
+            continue;
+        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };
         if kind.is_dir() {
             collect_parts(&path, depth + 1, protected, out);
-            continue;
-        }
-        if protected.iter().any(|folder| path.starts_with(folder)) {
             continue;
         }
         let is_part = path

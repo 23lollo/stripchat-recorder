@@ -2087,7 +2087,8 @@ impl RecorderApp {
         }
         for (username, err) in result.errors {
             if let Some(watch) = self.watch_mut(&username) {
-                watch.live = false;
+                // A failed check is not an offline model: keep the last state,
+                // so a network hiccup cannot stop a running recording.
                 watch.status = "unknown".into();
                 watch.note = err.clone();
             }
@@ -2121,7 +2122,7 @@ impl RecorderApp {
             {
                 start.push(watch.username.clone());
             }
-            if self.stop_offline && !watch.live {
+            if self.stop_offline && !watch.live && watch.status != "unknown" {
                 if let Some(id) = active {
                     stop.push(id);
                 }
@@ -2643,7 +2644,8 @@ impl RecorderApp {
                     }
                     shown += 1;
                     let key = format!("{}#{}", entry.path, entry.modified_ms);
-                    ui.horizontal(|ui| {
+                    let visible = ui
+                        .horizontal(|ui| {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(128.0, 72.0), egui::Sense::hover());
                         match thumbs.get(&key) {
@@ -2704,9 +2706,12 @@ impl RecorderApp {
                                 open_folder(parent);
                             }
                         }
-                    });
+                            ui.is_rect_visible(rect)
+                        })
+                        .inner;
                     ui.add_space(2.0);
-                    if thumbs.get(&key).is_none()
+                    if visible
+                        && thumbs.get(&key).is_none()
                         && !pending.contains(&key)
                         && !failed.contains(&key)
                     {
@@ -4168,7 +4173,8 @@ fn target_key(raw: &str) -> String {
     if host.contains("stripchat") || host.contains("strpst") {
         let path = &without_scheme[host_end..];
         if let Some(name) = path.split(['/', '?', '#']).find(|part| !part.is_empty()) {
-            return format!("user:{}", name.trim_start_matches('@'));
+            let name = name.trim_start_matches(|ch| ch == '@' || ch == '!');
+            return format!("user:{name}");
         }
     }
     if text.starts_with("http://") || text.starts_with("https://") || text.ends_with(".m3u8") {
@@ -4369,6 +4375,10 @@ mod tests {
             "user:somemodel"
         );
         assert_eq!(target_key("@SomeModel"), "user:somemodel");
+        assert_eq!(
+            target_key("https://stripchat.com/#!SomeModel"),
+            "user:somemodel"
+        );
         assert!(target_key("https://cdn.example/live.m3u8").starts_with("url:"));
     }
 
