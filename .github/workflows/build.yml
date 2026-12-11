@@ -50,7 +50,7 @@ jobs:
             stripchat-recorder-*-win64.zip
 
       - name: Publish the release
-        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
