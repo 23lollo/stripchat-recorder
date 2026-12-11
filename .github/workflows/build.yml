@@ -1,0 +1,70 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build the two programs
+        run: cargo build --release --bins
+
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f 2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      - name: Zip the two programs
+        shell: pwsh
+        run: Compress-Archive -Path target/release/stripchat-recorder.exe, target/release/stripchat-ui.exe -DestinationPath "stripchat-recorder-$env:GITHUB_REF_NAME-win64.zip"
+
+      - name: Keep the programs and the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: stripchat-recorder-win64
+          path: |
+            target/release/stripchat-recorder.exe
+            target/release/stripchat-ui.exe
+            stripchat-recorder-*-win64.zip
+
+      - name: Publish the release
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="stripchat-recorder-$GITHUB_REF_NAME-win64.zip"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              target/release/stripchat-recorder.exe \
+              target/release/stripchat-ui.exe \
+              "$zip" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag \
+              target/release/stripchat-recorder.exe \
+              target/release/stripchat-ui.exe \
+              "$zip"
+          fi

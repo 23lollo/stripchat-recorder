@@ -460,6 +460,85 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryDate {
+    Any,
+    Today,
+    Week,
+    Month,
+    Year,
+}
+
+impl LibraryDate {
+    const ALL: [Self; 5] = [Self::Any, Self::Today, Self::Week, Self::Month, Self::Year];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any date",
+            Self::Today => "Today",
+            Self::Week => "Last 7 days",
+            Self::Month => "Last 30 days",
+            Self::Year => "Last 365 days",
+        }
+    }
+
+    fn cutoff(self, now: u64) -> Option<u64> {
+        let day = 86_400_000u64;
+        match self {
+            Self::Any => None,
+            Self::Today => Some(local_midnight(now).unwrap_or(now.saturating_sub(day))),
+            Self::Week => Some(now.saturating_sub(7 * day)),
+            Self::Month => Some(now.saturating_sub(30 * day)),
+            Self::Year => Some(now.saturating_sub(365 * day)),
+        }
+    }
+}
+
+fn local_midnight(now: u64) -> Option<u64> {
+    use chrono::TimeZone;
+    let local = chrono::Local.timestamp_millis_opt(now as i64).single()?;
+    let start = local.date_naive().and_hms_opt(0, 0, 0)?;
+    chrono::Local
+        .from_local_datetime(&start)
+        .earliest()
+        .map(|time| time.timestamp_millis() as u64)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibrarySort {
+    Newest,
+    Oldest,
+    Largest,
+    Smallest,
+    Longest,
+    Shortest,
+    Name,
+}
+
+impl LibrarySort {
+    const ALL: [Self; 7] = [
+        Self::Newest,
+        Self::Oldest,
+        Self::Largest,
+        Self::Smallest,
+        Self::Longest,
+        Self::Shortest,
+        Self::Name,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest first",
+            Self::Oldest => "Oldest first",
+            Self::Largest => "Largest first",
+            Self::Smallest => "Smallest first",
+            Self::Longest => "Longest first",
+            Self::Shortest => "Shortest first",
+            Self::Name => "Name A-Z",
+        }
+    }
+}
+
 struct PollResult {
     resolved: Vec<(String, u64)>,
     statuses: Vec<ModelInfo>,
@@ -549,6 +628,11 @@ struct RecorderApp {
     totals_at: Option<Instant>,
     library_open: bool,
     library_query: String,
+    library_model: Option<String>,
+    library_date: LibraryDate,
+    library_sort: LibrarySort,
+    library_selected: HashSet<String>,
+    library_confirm_delete: bool,
     library: Vec<LibraryEntry>,
     library_scan: Option<Receiver<Vec<LibraryEntry>>>,
     library_scanned_at: Option<Instant>,
@@ -629,6 +713,11 @@ impl RecorderApp {
             totals_at: None,
             library_open: false,
             library_query: String::new(),
+            library_model: None,
+            library_date: LibraryDate::Any,
+            library_sort: LibrarySort::Newest,
+            library_selected: HashSet::new(),
+            library_confirm_delete: false,
             library: Vec::new(),
             library_scan: None,
             library_scanned_at: None,
@@ -2504,7 +2593,11 @@ impl RecorderApp {
         };
         match rx.try_recv() {
             Ok(entries) => {
+                let paths: HashSet<String> =
+                    entries.iter().map(|entry| entry.path.clone()).collect();
                 self.library = entries;
+                self.library_selected.retain(|path| paths.contains(path));
+                self.library_confirm_delete = false;
                 self.library_scan = None;
                 self.save_library();
             }
@@ -2560,20 +2653,6 @@ impl RecorderApp {
             self.library_scan();
         }
         let pal = self.palette();
-        let query = self.library_query.trim().to_lowercase();
-        let matched = if query.is_empty() {
-            self.library.len()
-        } else {
-            self.library
-                .iter()
-                .filter(|entry| library_matches(entry, &query))
-                .count()
-        };
-        let count = if query.is_empty() {
-            format!("{} files", self.library.len())
-        } else {
-            format!("{matched} of {} files", self.library.len())
-        };
         let mut back = false;
         let mut refresh = false;
         ui.add_space(4.0);
@@ -2594,58 +2673,175 @@ impl RecorderApp {
             if ui.button(refresh_text).clicked() {
                 refresh = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(count).small().color(pal.muted));
-            });
         });
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Search");
             ui.add(
                 egui::TextEdit::singleline(&mut self.library_query)
-                    .desired_width(320.0)
+                    .desired_width(280.0)
                     .hint_text("model or file name"),
             );
             if !self.library_query.is_empty() && ui.small_button("Clear").clicked() {
                 self.library_query.clear();
             }
         });
+        let models = library_models(&self.library);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Model");
+            egui::ComboBox::from_id_salt("library_model")
+                .selected_text(
+                    self.library_model
+                        .clone()
+                        .unwrap_or_else(|| "All models".to_string()),
+                )
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.library_model.is_none(), "All models")
+                        .clicked()
+                    {
+                        self.library_model = None;
+                    }
+                    for model in &models {
+                        let selected = self
+                            .library_model
+                            .as_deref()
+                            .is_some_and(|current| current.eq_ignore_ascii_case(model));
+                        if ui.selectable_label(selected, model).clicked() {
+                            self.library_model = Some(model.clone());
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+            ui.label("Date");
+            egui::ComboBox::from_id_salt("library_date")
+                .selected_text(self.library_date.label())
+                .show_ui(ui, |ui| {
+                    for value in LibraryDate::ALL {
+                        ui.selectable_value(&mut self.library_date, value, value.label());
+                    }
+                });
+            ui.add_space(8.0);
+            ui.label("Sort");
+            egui::ComboBox::from_id_salt("library_sort")
+                .selected_text(self.library_sort.label())
+                .show_ui(ui, |ui| {
+                    for value in LibrarySort::ALL {
+                        ui.selectable_value(&mut self.library_sort, value, value.label());
+                    }
+                });
+        });
+        let query = self.library_query.trim().to_lowercase();
+        let model = self.library_model.clone();
+        let cutoff = self.library_date.cutoff(now_ms());
+        let mut rows: Vec<&LibraryEntry> = self
+            .library
+            .iter()
+            .filter(|entry| library_visible(entry, &query, model.as_deref(), cutoff))
+            .collect();
+        sort_library(&mut rows, self.library_sort);
+        let matched = rows.len();
+        let mut select_all = false;
+        let mut clear_selection = false;
+        let mut open_selected = false;
+        let mut delete_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            let selected = self.library_selected.len();
+            ui.label(
+                RichText::new(format!("{selected} selected"))
+                    .small()
+                    .color(pal.muted),
+            );
+            if ui
+                .add_enabled(matched > 0, egui::Button::new("Select all"))
+                .on_hover_text("Select every file that matches the filters.")
+                .clicked()
+            {
+                select_all = true;
+            }
+            if ui
+                .add_enabled(selected > 0, egui::Button::new("Clear"))
+                .clicked()
+            {
+                clear_selection = true;
+            }
+            if ui
+                .add_enabled(selected > 0, egui::Button::new("Open selected"))
+                .on_hover_text("Open the selected files in the default player.")
+                .clicked()
+            {
+                open_selected = true;
+            }
+            let delete_label = if self.library_confirm_delete {
+                format!("Confirm delete ({selected})")
+            } else {
+                "Delete...".to_string()
+            };
+            let button = egui::Button::new(
+                RichText::new(delete_label).color(if self.library_confirm_delete {
+                    Color32::WHITE
+                } else {
+                    pal.danger
+                }),
+            );
+            let button = if self.library_confirm_delete {
+                button.fill(ACCENT)
+            } else {
+                button
+            };
+            if ui
+                .add_enabled(selected > 0, button)
+                .on_hover_text("Delete the selected files from the disk.")
+                .clicked()
+            {
+                delete_clicked = true;
+            }
+            let text = if matched == self.library.len() {
+                format!("{} files", self.library.len())
+            } else {
+                format!("{matched} of {} files", self.library.len())
+            };
+            ui.label(RichText::new(text).small().color(pal.muted));
+        });
         ui.add_space(4.0);
-        if !query.is_empty() && matched == 0 {
-            ui.label(
-                RichText::new(format!("No files match \"{}\".", self.library_query.trim()))
-                    .color(pal.muted),
-            );
-        } else if self.library.is_empty() && self.library_scan.is_none() {
-            ui.label(
-                RichText::new("No files yet. Start a recording, then press Refresh.")
-                    .color(pal.muted),
-            );
+        if matched == 0 {
+            let filtered = !query.is_empty() || model.is_some() || cutoff.is_some();
+            let text = if self.library.is_empty() && !filtered {
+                "No files yet. Start a recording, then press Refresh."
+            } else {
+                "No files match these filters."
+            };
+            ui.label(RichText::new(text).color(pal.muted));
         }
-        let library = &self.library;
         let thumbs_dir = self.state.join("thumbs");
         let thumbs = &self.thumbs;
         let pending = &self.thumb_pending;
         let failed = &self.thumb_failed;
         let mut requests: Vec<ThumbJob> = Vec::new();
+        let mut select_changes: Vec<(String, bool)> = Vec::new();
         let mut cut = false;
         egui::ScrollArea::vertical()
             .id_salt("library_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut shown = 0usize;
-                for entry in library {
-                    if !query.is_empty() && !library_matches(entry, &query) {
-                        continue;
-                    }
+                for entry in &rows {
                     if shown >= 400 {
                         cut = true;
                         break;
                     }
                     shown += 1;
                     let key = format!("{}#{}", entry.path, entry.modified_ms);
+                    let mut chosen = self.library_selected.contains(&entry.path);
                     let visible = ui
                         .horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut chosen, "")
+                                .on_hover_text("Select this file.")
+                                .changed()
+                            {
+                                select_changes.push((entry.path.clone(), chosen));
+                            }
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(128.0, 72.0), egui::Sense::hover());
                         match thumbs.get(&key) {
@@ -2728,9 +2924,44 @@ impl RecorderApp {
             self.thumb_pending.insert(job.key.clone());
             let _ = self.thumb_tx.send(job);
         }
+        for (path, chosen) in select_changes {
+            if chosen {
+                self.library_selected.insert(path);
+            } else {
+                self.library_selected.remove(&path);
+            }
+            self.library_confirm_delete = false;
+        }
+        if select_all {
+            let chosen: Vec<String> = self
+                .library
+                .iter()
+                .filter(|entry| library_visible(entry, &query, model.as_deref(), cutoff))
+                .map(|entry| entry.path.clone())
+                .collect();
+            self.library_selected.extend(chosen);
+            self.library_confirm_delete = false;
+        }
+        if clear_selection {
+            self.library_selected.clear();
+            self.library_confirm_delete = false;
+        }
+        if open_selected {
+            let paths: Vec<String> = self.library_selected.iter().cloned().collect();
+            for path in paths {
+                let _ = open::that(path);
+            }
+        }
+        if delete_clicked {
+            if self.library_confirm_delete {
+                self.delete_library_selection();
+            } else {
+                self.library_confirm_delete = true;
+            }
+        }
         if cut {
             ui.label(
-                RichText::new("Showing the first 400 files. Use the search to narrow down.")
+                RichText::new("Showing the first 400 matches. Narrow the filters to see more.")
                     .small()
                     .color(pal.muted),
             );
@@ -2741,6 +2972,36 @@ impl RecorderApp {
         if refresh {
             self.library_scan();
         }
+    }
+
+    /// Delete the files selected in the Library, with their `.ts` twin.
+    fn delete_library_selection(&mut self) {
+        let selected: Vec<String> = self.library_selected.iter().cloned().collect();
+        let (summary, gone) = delete_library_files(&selected);
+        drop_library_entries(&mut self.library, &gone);
+        self.library_selected.clear();
+        self.library_confirm_delete = false;
+        if summary.removed > 0 {
+            self.save_library();
+            self.event(
+                EventLevel::Info,
+                format!(
+                    "Library: removed {}, {} freed.",
+                    file_count(summary.removed),
+                    human_size(summary.bytes)
+                ),
+            );
+        }
+        if summary.failed > 0 {
+            self.event(
+                EventLevel::Error,
+                format!(
+                    "Library: {} could not be removed - close the player and retry.",
+                    file_count(summary.failed)
+                ),
+            );
+        }
+        self.library_scan();
     }
 
     /// Delete old files of a model, as set in its settings.
@@ -3890,6 +4151,90 @@ fn library_matches(entry: &LibraryEntry, query: &str) -> bool {
     entry.model.to_lowercase().contains(query) || entry.name.to_lowercase().contains(query)
 }
 
+fn library_visible(
+    entry: &LibraryEntry,
+    query: &str,
+    model: Option<&str>,
+    cutoff: Option<u64>,
+) -> bool {
+    if !query.is_empty() && !library_matches(entry, query) {
+        return false;
+    }
+    if let Some(model) = model {
+        if !entry.model.eq_ignore_ascii_case(model) {
+            return false;
+        }
+    }
+    cutoff.is_none_or(|cut| entry.modified_ms >= cut)
+}
+
+fn sort_library(rows: &mut [&LibraryEntry], sort: LibrarySort) {
+    use std::cmp::Reverse;
+    match sort {
+        LibrarySort::Newest => rows.sort_by_key(|entry| Reverse(entry.modified_ms)),
+        LibrarySort::Oldest => rows.sort_by_key(|entry| entry.modified_ms),
+        LibrarySort::Largest => rows.sort_by_key(|entry| Reverse(entry.bytes)),
+        LibrarySort::Smallest => rows.sort_by_key(|entry| entry.bytes),
+        LibrarySort::Longest => rows.sort_by_key(|entry| Reverse(entry.duration_ms)),
+        LibrarySort::Shortest => rows.sort_by_key(|entry| entry.duration_ms),
+        LibrarySort::Name => rows.sort_by_key(|entry| entry.name.to_lowercase()),
+    }
+}
+
+#[derive(Default, Debug)]
+struct DeleteSummary {
+    removed: usize,
+    bytes: u64,
+    failed: usize,
+}
+
+/// Remove the given files, with their `.ts` or `.mp4` twin.
+fn delete_library_files(selected: &[String]) -> (DeleteSummary, HashSet<String>) {
+    let mut summary = DeleteSummary::default();
+    let mut gone: HashSet<String> = HashSet::new();
+    for raw in selected {
+        let path = PathBuf::from(raw);
+        let mut targets = vec![path.clone()];
+        let twin = if ext_is(&path, &["mp4", "m4v", "mov"]) {
+            Some(path.with_extension("ts"))
+        } else if ext_is(&path, &["ts"]) {
+            Some(path.with_extension("mp4"))
+        } else {
+            None
+        };
+        if let Some(twin) = twin.filter(|twin| twin.is_file()) {
+            targets.push(twin);
+        }
+        for target in targets {
+            let size = fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+            match fs::remove_file(&target) {
+                Ok(()) => {
+                    summary.removed += 1;
+                    summary.bytes = summary.bytes.saturating_add(size);
+                    gone.insert(target.to_string_lossy().into_owned());
+                }
+                Err(_) => summary.failed += 1,
+            }
+        }
+    }
+    (summary, gone)
+}
+
+fn drop_library_entries(library: &mut Vec<LibraryEntry>, gone: &HashSet<String>) {
+    library.retain(|entry| !gone.contains(&entry.path));
+}
+
+fn library_models(entries: &[LibraryEntry]) -> Vec<String> {
+    let mut models: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.model.clone())
+        .filter(|model| !model.is_empty())
+        .collect();
+    models.sort_by_key(|model| model.to_lowercase());
+    models.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    models
+}
+
 fn open_folder(path: &Path) {
     let _ = fs::create_dir_all(path);
     let _ = open::that(path);
@@ -4112,6 +4457,10 @@ fn fmt_time(ms: u64) -> String {
         .to_string()
 }
 
+fn file_count(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "file" } else { "files" })
+}
+
 fn human_size(bytes: u64) -> String {
     let mut value = bytes as f64;
     for unit in ["B", "KB", "MB", "GB"] {
@@ -4187,7 +4536,8 @@ fn target_key(raw: &str) -> String {
 mod tests {
     use super::{
         file_start_ms, fmt_minutes, hit_max, human_time, is_newer, library_entry, library_matches,
-        minutes_arg, safe_name, scan_roots, target_key, Session,
+        library_models, library_visible, minutes_arg, safe_name, scan_roots, sort_library, target_key,
+        LibraryEntry, LibrarySort, Session,
     };
     use crate::record::MAX_MARKER;
     use chrono::TimeZone;
@@ -4244,6 +4594,90 @@ mod tests {
         assert_eq!(super::load_thumb(&cache, 111), Some(rgba));
         assert_eq!(super::load_thumb(&cache, 222), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_entry(name: &str, model: &str, bytes: u64, modified_ms: u64, duration_ms: u64) -> LibraryEntry {
+        LibraryEntry {
+            path: format!("recordings/{model}/{name}"),
+            model: model.into(),
+            name: name.into(),
+            bytes,
+            modified_ms,
+            duration_ms,
+        }
+    }
+
+    #[test]
+    fn deletes_the_file_the_ts_twin_and_the_index_entry() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stripchat-delete-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let mp4 = dir.join("rec_1.mp4");
+        let ts = dir.join("rec_1.ts");
+        let other = dir.join("rec_2.mp4");
+        std::fs::write(&mp4, b"mp4-data").expect("write mp4");
+        std::fs::write(&ts, b"ts").expect("write ts");
+        std::fs::write(&other, b"other").expect("write other");
+        let mut first = sample_entry("rec_1.mp4", "alice", 0, 1, 0);
+        first.path = mp4.to_string_lossy().into_owned();
+        let mut second = sample_entry("rec_2.mp4", "bob", 0, 2, 0);
+        second.path = other.to_string_lossy().into_owned();
+        let mut library = vec![first, second];
+
+        let selected = vec![mp4.to_string_lossy().into_owned()];
+        let (summary, gone) = super::delete_library_files(&selected);
+        super::drop_library_entries(&mut library, &gone);
+
+        assert!(!mp4.exists(), "the mp4 is gone");
+        assert!(!ts.exists(), "the ts twin is gone");
+        assert!(other.exists(), "the other file stays");
+        assert_eq!(summary.removed, 2);
+        assert_eq!(summary.bytes, 10);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(library.len(), 1);
+        assert_eq!(library[0].path, other.to_string_lossy().into_owned());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_the_library_by_model_date_and_query() {
+        let a = sample_entry("a.mp4", "alice", 10, 1_000, 500);
+        let b = sample_entry("b.mp4", "bob", 30, 3_000, 100);
+        let c = sample_entry("c.mp4", "alice", 20, 2_000, 900);
+        let entries = [a, b, c];
+        let alice: Vec<&LibraryEntry> = entries
+            .iter()
+            .filter(|entry| library_visible(entry, "", Some("alice"), None))
+            .collect();
+        assert_eq!(alice.len(), 2);
+        assert!(library_visible(&entries[0], "a.mp4", None, None));
+        assert!(library_visible(&entries[0], "", None, Some(1_000)));
+        assert!(!library_visible(&entries[0], "", None, Some(1_001)));
+        assert_eq!(library_models(&entries), vec!["alice", "bob"]);
+    }
+
+    #[test]
+    fn sorts_the_library() {
+        let a = sample_entry("a.mp4", "alice", 10, 1_000, 500);
+        let b = sample_entry("b.mp4", "bob", 30, 3_000, 100);
+        let c = sample_entry("c.mp4", "alice", 20, 2_000, 900);
+        let entries = [a, b, c];
+        let names = |sort: LibrarySort| {
+            let mut rows: Vec<&LibraryEntry> = entries.iter().collect();
+            sort_library(&mut rows, sort);
+            rows.iter().map(|entry| entry.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(LibrarySort::Newest), vec!["b.mp4", "c.mp4", "a.mp4"]);
+        assert_eq!(names(LibrarySort::Oldest), vec!["a.mp4", "c.mp4", "b.mp4"]);
+        assert_eq!(names(LibrarySort::Largest), vec!["b.mp4", "c.mp4", "a.mp4"]);
+        assert_eq!(names(LibrarySort::Longest), vec!["c.mp4", "a.mp4", "b.mp4"]);
+        assert_eq!(names(LibrarySort::Name), vec!["a.mp4", "b.mp4", "c.mp4"]);
     }
 
     #[test]

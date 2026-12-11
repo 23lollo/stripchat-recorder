@@ -1,6 +1,6 @@
 [package]
 name = "stripchat-recorder"
-version = "3.0.1"
+version = "3.1.0"
 edition = "2021"
 description = "Stripchat live recorder with a concurrent HLS segment downloader and a Rust desktop UI"
 license = "MIT"

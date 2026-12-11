@@ -17,6 +17,12 @@ use crate::options::Options;
 
 pub const MAX_MARKER: &str = "maximum time reached";
 
+/// First pause after a failed playlist read, then doubles up to the cap.
+const RETRY_FIRST: f64 = 2.0;
+const RETRY_MAX: f64 = 30.0;
+/// Give up on a silent playlist only after this long, then close the file.
+const PLAYLIST_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
 /// Download the live playlist until it ends or the user stops it.
 ///
 /// Segments are fetched by a bounded pool (one semaphore, `--connections`
@@ -60,6 +66,9 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
     let mut total_segments = 0u64;
     let mut last_growth = Instant::now();
     let mut failures = 0u32;
+    let mut init_failures = 0u32;
+    let mut init_waiting_since: Option<Instant> = None;
+    let mut answered_at = Instant::now();
     let mut last_logged = 0u64;
 
     loop {
@@ -97,14 +106,22 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
         let text = match load_playlist(&client, &playlist).await {
             Some(text) => {
                 failures = 0;
+                answered_at = Instant::now();
                 text
             }
             None => {
                 failures += 1;
-                if failures >= 6 {
-                    bail!("the playlist stopped answering - the stream ended");
+                if answered_at.elapsed() > PLAYLIST_PATIENCE {
+                    log::warn("the playlist did not answer for ten minutes - ending the file");
+                    break;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                let delay = retry_delay(failures);
+                log::warn(&format!(
+                    "the playlist did not answer - retrying in {delay:.0}s"
+                ));
+                if !pause(&stop_flag, stop_file.as_deref(), delay).await {
+                    break;
+                }
                 continue;
             }
         };
@@ -131,14 +148,25 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
                         file.write_all(&bytes).await?;
                         file_bytes += bytes.len() as u64;
                         fmp4 = true;
+                        init_failures = 0;
+                        init_waiting_since = None;
                     }
                     Err(err) => {
-                        log::warn(&format!("cannot read the stream init segment: {err}"));
-                        failures += 1;
-                        if failures >= 6 {
-                            bail!("the init segment stopped answering - the stream ended");
+                        init_failures += 1;
+                        let since = *init_waiting_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() > PLAYLIST_PATIENCE {
+                            log::warn(
+                                "the stream init segment did not answer for ten minutes - ending the file",
+                            );
+                            break;
                         }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let delay = retry_delay(init_failures);
+                        log::warn(&format!(
+                            "cannot read the stream init segment: {err} - retrying in {delay:.0}s"
+                        ));
+                        if !pause(&stop_flag, stop_file.as_deref(), delay).await {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -201,6 +229,7 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
                 log::warn(&format!("missed segment {next} - continuing from {first}"));
                 next_seq = Some(first);
                 pending.retain(|seq, _| *seq >= first);
+                last_growth = Instant::now();
             }
         }
 
@@ -235,6 +264,28 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
     drop(file);
     finished.push(part_path);
     finish_files(finished, fmp4, opts)
+}
+
+/// The pause after a failed read: 2, 4, 8, 16, then 30 seconds.
+fn retry_delay(failures: u32) -> f64 {
+    let step = 2f64.powi(failures.saturating_sub(1).min(4) as i32);
+    (RETRY_FIRST * step).min(RETRY_MAX)
+}
+
+/// Sleep in one second steps, so a stop request is not missed during a retry.
+async fn pause(stop: &AtomicBool, stop_file: Option<&str>, seconds: f64) -> bool {
+    let mut left = seconds.max(0.0);
+    while left > 0.0 {
+        if stop.load(Ordering::Relaxed)
+            || stop_file.is_some_and(|path| Path::new(path).exists())
+        {
+            return false;
+        }
+        let step = left.min(1.0);
+        tokio::time::sleep(Duration::from_secs_f64(step)).await;
+        left -= step;
+    }
+    true
 }
 
 async fn load_playlist(client: &Client, playlist: &str) -> Option<String> {
@@ -386,5 +437,20 @@ fn sanitize(name: &str) -> String {
         "stream".into()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_delay;
+
+    #[test]
+    fn grows_the_retry_pause_up_to_the_cap() {
+        assert_eq!(retry_delay(1), 2.0);
+        assert_eq!(retry_delay(2), 4.0);
+        assert_eq!(retry_delay(3), 8.0);
+        assert_eq!(retry_delay(4), 16.0);
+        assert_eq!(retry_delay(5), 30.0);
+        assert_eq!(retry_delay(60), 30.0);
     }
 }

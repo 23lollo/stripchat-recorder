@@ -26,6 +26,21 @@ Binaries land in `target/release/`:
 Requirements: Rust 1.85 or newer, ffmpeg on PATH for the MP4 remux, and an
 internet connection.
 
+## Releases
+
+Every push to `main` runs the tests and builds the two `.exe` files on Windows;
+the files stay attached to the workflow run. To publish a release, push a tag
+that matches the version in `Cargo.toml`:
+
+```bash
+git tag v3.0.2
+git push origin v3.0.2
+```
+
+The workflow checks that the tag and the version agree, then creates the
+release with `stripchat-recorder.exe`, `stripchat-ui.exe` and the zip of both.
+A rerun fills the existing release instead of making a second one.
+
 ## Command line
 
 ```bash
@@ -80,7 +95,11 @@ Exit codes: `0` done, `1` error, `2` bad usage, `3` offline, `4` advert/preview.
 4. Each segment is appended to a temporary file as soon as its turn in the
    sequence comes. Fragmented MP4 streams start with their init segment. Only a
    few segments sit in memory; the file grows on disk. The playlist is
-   refreshed every half target duration, so a long show uses flat memory.
+   refreshed every half target duration, so a long show uses flat memory. If the
+   playlist stops answering, the recorder retries in the same run with pauses of
+   2, 4, 8, 16, then 30 seconds, and keeps writing into the same file. A stop
+   request still ends it at once. After ten minutes without an answer it closes
+   the file.
 5. `Ctrl+C`, the stop file, `--max-minutes`, or an `ENDLIST` ends the run. The
    recording is then remuxed with `ffmpeg -c copy` when MP4 output is enabled.
 
@@ -141,8 +160,12 @@ folder, and prints a summary at the end. `--ffmpeg PATH` picks the binary, so
 `--fix` works where ffmpeg is not on PATH.
 
 **Library** lists the saved files with a preview frame, duration and size, and
-searches by model or file name. It reads finished files only, in the
-background, so recordings keep running. Duration comes from the file content: the
+searches by model or file name. **Model** and **Date** narrow the list, and
+**Sort** orders it by date, size, length or name. A checkbox selects a file;
+**Select all** picks every file that matches the filters. **Open selected**
+opens them in the default player. **Delete...** asks for a second click, then
+removes the files and their `.ts` twin from the disk. It reads finished files
+only, in the background, so recordings keep running. Duration comes from the file content: the
 MP4 header, or the timestamps of a `.ts`. Other files fall back to an estimate
 from the time in the file name to the last change of the file. A `.ts` with its `.mp4` twin counts once. Preview frames are
 cached in `.ui/thumbs`; a frame is made again only when the file changes, and
