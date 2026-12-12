@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use crate::api::{self, ModelInfo};
 use crate::options::Options;
 use crate::parts::{collect_parts, finish_part};
+use crate::record::{health_path, read_health, RecordingHealth, MAX_MARKER};
 use crate::VERSION;
-use crate::record::MAX_MARKER;
 
 const ACCENT: Color32 = Color32::from_rgb(225, 29, 72);
 
@@ -266,6 +266,8 @@ struct LibraryEntry {
     bytes: u64,
     modified_ms: u64,
     duration_ms: u64,
+    #[serde(default)]
+    health: RecordingHealth,
 }
 
 struct ThumbJob {
@@ -2772,9 +2774,9 @@ impl RecorderApp {
                 open_selected = true;
             }
             let delete_label = if self.library_confirm_delete {
-                format!("Confirm delete ({selected})")
+                format!("Confirm recycle ({selected})")
             } else {
-                "Delete...".to_string()
+                "Recycle...".to_string()
             };
             let button = egui::Button::new(
                 RichText::new(delete_label).color(if self.library_confirm_delete {
@@ -2790,7 +2792,7 @@ impl RecorderApp {
             };
             if ui
                 .add_enabled(selected > 0, button)
-                .on_hover_text("Delete the selected files from the disk.")
+                .on_hover_text("Move the selected files to the Recycle Bin.")
                 .clicked()
             {
                 delete_clicked = true;
@@ -2877,7 +2879,41 @@ impl RecorderApp {
                             } else {
                                 "-".to_string()
                             };
-                            ui.label(RichText::new(&entry.name).strong().color(pal.ink));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&entry.name).strong().color(pal.ink));
+                                let health = entry.health;
+                                let gaps = health
+                                    .missed_segments
+                                    .saturating_add(health.failed_segments);
+                                if gaps > 0 {
+                                    let tip = if health.missed_segments > 0
+                                        && health.failed_segments > 0
+                                    {
+                                        format!(
+                                            "The recorder lost {} segments; {} downloads failed and were not recovered.",
+                                            health.missed_segments, health.failed_segments
+                                        )
+                                    } else if health.missed_segments > 0 {
+                                        "The recorder lost segments, so this file has holes."
+                                            .to_string()
+                                    } else {
+                                        format!(
+                                            "{} segments failed and were not recovered, so this file has holes.",
+                                            health.failed_segments
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("gaps: {gaps}"))
+                                            .small()
+                                            .strong()
+                                            .color(pal.warn),
+                                    )
+                                    .on_hover_text(tip);
+                                } else {
+                                    ui.label(RichText::new("complete").small().color(pal.ok))
+                                        .on_hover_text("The recorder did not lose a segment.");
+                                }
+                            });
                             ui.label(
                                 RichText::new(format!(
                                     "{} · {} · {}",
@@ -2980,7 +3016,7 @@ impl RecorderApp {
             self.event(
                 EventLevel::Info,
                 format!(
-                    "Library: removed {}, {} freed.",
+                    "Library: moved {} to the Recycle Bin, {} freed.",
                     file_count(summary.removed),
                     human_size(summary.bytes)
                 ),
@@ -2990,7 +3026,7 @@ impl RecorderApp {
             self.event(
                 EventLevel::Error,
                 format!(
-                    "Library: {} could not be removed - close the player and retry.",
+                    "Library: {} could not move to the Recycle Bin - close the player and retry.",
                     file_count(summary.failed)
                 ),
             );
@@ -3039,6 +3075,7 @@ impl RecorderApp {
                 if fs::remove_file(path).is_ok() {
                     removed += 1;
                     bytes = bytes.saturating_add(*size);
+                    let _ = fs::remove_file(health_path(path));
                 }
             }
         }
@@ -3959,6 +3996,7 @@ fn library_entry(path: PathBuf, bytes: u64, modified_ms: u64) -> LibraryEntry {
         bytes,
         modified_ms,
         duration_ms,
+        health: read_health(&path),
     }
 }
 
@@ -4182,8 +4220,21 @@ struct DeleteSummary {
     failed: usize,
 }
 
-/// Remove the given files, with their `.ts` or `.mp4` twin.
+/// Move the given files to the Recycle Bin, with their `.ts` or `.mp4` twin.
 fn delete_library_files(selected: &[String]) -> (DeleteSummary, HashSet<String>) {
+    delete_library_files_with(selected, recycle)
+}
+
+fn recycle(path: &Path) -> std::io::Result<()> {
+    trash::delete(path)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))
+}
+
+/// The remove step is a parameter so tests do not fill the real Recycle Bin.
+fn delete_library_files_with(
+    selected: &[String],
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> (DeleteSummary, HashSet<String>) {
     let mut summary = DeleteSummary::default();
     let mut gone: HashSet<String> = HashSet::new();
     for raw in selected {
@@ -4201,11 +4252,13 @@ fn delete_library_files(selected: &[String]) -> (DeleteSummary, HashSet<String>)
         }
         for target in targets {
             let size = fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
-            match fs::remove_file(&target) {
+            match remove(&target) {
                 Ok(()) => {
                     summary.removed += 1;
                     summary.bytes = summary.bytes.saturating_add(size);
                     gone.insert(target.to_string_lossy().into_owned());
+                    // The sidecar is tiny; send it along so a restore keeps the report.
+                    let _ = remove(&health_path(&target));
                 }
                 Err(_) => summary.failed += 1,
             }
@@ -4533,7 +4586,7 @@ mod tests {
         library_models, library_visible, minutes_arg, safe_name, scan_roots, sort_library, target_key,
         LibraryDate, LibraryEntry, LibrarySort, Session,
     };
-    use crate::record::MAX_MARKER;
+    use crate::record::{RecordingHealth, MAX_MARKER};
     use chrono::TimeZone;
     use std::path::Path;
 
@@ -4598,6 +4651,7 @@ mod tests {
             bytes,
             modified_ms,
             duration_ms,
+            health: RecordingHealth::default(),
         }
     }
 
@@ -4625,7 +4679,8 @@ mod tests {
         let mut library = vec![first, second];
 
         let selected = vec![mp4.to_string_lossy().into_owned()];
-        let (summary, gone) = super::delete_library_files(&selected);
+        let (summary, gone) =
+            super::delete_library_files_with(&selected, |path| std::fs::remove_file(path));
         super::drop_library_entries(&mut library, &gone);
 
         assert!(!mp4.exists(), "the mp4 is gone");
@@ -4655,12 +4710,61 @@ mod tests {
         std::fs::write(&ts, b"ts").expect("write ts");
         std::fs::write(&mp4, b"mp4").expect("write mp4");
         let selected = vec![ts.to_string_lossy().into_owned()];
-        let (summary, gone) = super::delete_library_files(&selected);
+        let (summary, gone) =
+            super::delete_library_files_with(&selected, |path| std::fs::remove_file(path));
         assert!(!ts.exists(), "the ts is gone");
         assert!(!mp4.exists(), "the mp4 twin is gone");
         assert_eq!(summary.removed, 2);
         assert_eq!(summary.failed, 0);
         assert_eq!(gone.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deletes_the_health_sidecar_with_the_recording() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stripchat-delete-health-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let mp4 = dir.join("rec.mp4");
+        let sidecar = dir.join("rec.health.json");
+        std::fs::write(&mp4, b"mp4").expect("write mp4");
+        std::fs::write(&sidecar, br#"{"missed_segments":2}"#).expect("write health");
+        let selected = vec![mp4.to_string_lossy().into_owned()];
+        let (summary, _) =
+            super::delete_library_files_with(&selected, |path| std::fs::remove_file(path));
+        assert_eq!(summary.removed, 1);
+        assert!(!mp4.exists(), "the mp4 is gone");
+        assert!(!sidecar.exists(), "the health sidecar is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_a_recording_with_gaps_from_its_health_sidecar() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stripchat-health-entry-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let mp4 = dir.join("alice_20261210_100000_000.mp4");
+        std::fs::write(&mp4, b"x").expect("write mp4");
+        std::fs::write(
+            dir.join("alice_20261210_100000_000.health.json"),
+            br#"{"missed_segments":2,"failed_segments":5}"#,
+        )
+        .expect("write health");
+        let entry = library_entry(mp4, 1, super::now_ms());
+        assert_eq!(entry.health.missed_segments, 2);
+        assert_eq!(entry.health.failed_segments, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4740,12 +4844,36 @@ mod tests {
             .open(&path)
             .expect("open mp4");
         let selected = vec![path.to_string_lossy().into_owned()];
-        let (summary, gone) = super::delete_library_files(&selected);
+        let (summary, gone) =
+            super::delete_library_files_with(&selected, |path| std::fs::remove_file(path));
         assert_eq!(summary.removed, 0);
         assert_eq!(summary.failed, 1);
         assert!(gone.is_empty());
         assert!(path.exists());
         drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "moves a temp file into the real Recycle Bin"]
+    fn moves_a_temp_file_to_the_recycle_bin() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stripchat-recycle-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let path = dir.join(format!("stripchat-recycle-check-{stamp}.mp4"));
+        std::fs::write(&path, b"data").expect("write mp4");
+        let selected = vec![path.to_string_lossy().into_owned()];
+        let (summary, _) = super::delete_library_files(&selected);
+        assert_eq!(summary.removed, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(!path.exists(), "the file left the folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

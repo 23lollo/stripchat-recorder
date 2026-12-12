@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -22,6 +23,41 @@ const RETRY_FIRST: f64 = 2.0;
 const RETRY_MAX: f64 = 30.0;
 /// Give up on a silent playlist only after this long, then close the file.
 const PLAYLIST_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
+/// Problems seen while a recording was written. The Library reads this
+/// summary from the sidecar and marks the recording.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RecordingHealth {
+    #[serde(default)]
+    pub missed_segments: u32,
+    #[serde(default)]
+    pub failed_segments: u32,
+}
+
+impl RecordingHealth {
+    pub fn any(self) -> bool {
+        self.missed_segments > 0 || self.failed_segments > 0
+    }
+}
+
+/// `<name>.health.json` sits next to `<name>.mp4` or `<name>.ts`.
+pub fn health_path(video: &Path) -> PathBuf {
+    video.with_extension("health.json")
+}
+
+/// Only recordings with a problem get a sidecar, so a clean folder stays clean.
+pub fn write_health(video: &Path, health: RecordingHealth) -> std::io::Result<()> {
+    let text = serde_json::to_string(&health)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+    std::fs::write(health_path(video), text)
+}
+
+pub fn read_health(video: &Path) -> RecordingHealth {
+    std::fs::read_to_string(health_path(video))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
 
 /// Download the live playlist until it ends or the user stops it.
 ///
@@ -53,7 +89,7 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
     let mut file_started = Instant::now();
     let mut part_path = new_path(&dir, &safe);
     let mut file = open(&part_path).await?;
-    let mut finished: Vec<PathBuf> = Vec::new();
+    let mut finished: Vec<(PathBuf, RecordingHealth)> = Vec::new();
     let mut fmp4 = false;
     let mut needs_init = true;
     let semaphore = Arc::new(Semaphore::new(opts.connections));
@@ -66,6 +102,8 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
     let mut total_segments = 0u64;
     let mut last_growth = Instant::now();
     let mut failures = 0u32;
+    let mut missed_segments = 0u32;
+    let mut failed_seqs: HashSet<u64> = HashSet::new();
     let mut init_failures = 0u32;
     let mut init_waiting_since: Option<Instant> = None;
     let mut answered_at = Instant::now();
@@ -92,13 +130,23 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
             {
                 file.flush().await?;
                 drop(file);
-                finished.push(part_path.clone());
+                // The closed file keeps its own gaps; the next one starts clean.
+                let closed = RecordingHealth {
+                    missed_segments,
+                    failed_segments: failed_seqs
+                        .iter()
+                        .filter(|seq| **seq < next_seq.unwrap_or(0))
+                        .count() as u32,
+                };
+                finished.push((part_path.clone(), closed));
                 part_path = new_path(&dir, &safe);
                 file = open(&part_path).await?;
                 file_started = Instant::now();
                 file_bytes = 0;
                 file_segments = 0;
                 needs_init = true;
+                missed_segments = 0;
+                failed_seqs.clear();
                 log::line("starting a new file");
             }
         }
@@ -201,17 +249,17 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
             let referer = format!("{}/", api::API_BASE);
             set.spawn(async move {
                 let _permit = permits.acquire_owned().await;
-                download(&client, &segment, &referer)
-                    .await
-                    .map(|bytes| (segment.seq, bytes))
+                (segment.seq, download(&client, &segment, &referer).await)
             });
         }
         while let Some(result) = set.join_next().await {
             match result {
-                Ok(Ok((seq, bytes))) => {
+                Ok((seq, Ok(bytes))) => {
+                    failed_seqs.remove(&seq);
                     pending.insert(seq, bytes);
                 }
-                Ok(Err(err)) => {
+                Ok((seq, Err(err))) => {
+                    failed_seqs.insert(seq);
                     log::warn(&format!("a segment failed: {err}"));
                 }
                 Err(err) => {
@@ -226,9 +274,12 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
             (next_seq, media.segments.first().map(|segment| segment.seq))
         {
             if first > next && !pending.contains_key(&next) {
+                missed_segments = missed_segments
+                    .saturating_add((first - next).min(u32::MAX as u64) as u32);
                 log::warn(&format!("missed segment {next} - continuing from {first}"));
                 next_seq = Some(first);
                 pending.retain(|seq, _| *seq >= first);
+                failed_seqs.retain(|seq| *seq >= first);
                 last_growth = Instant::now();
             }
         }
@@ -262,7 +313,13 @@ pub async fn record(room: &Room, opts: &Options) -> Result<Option<PathBuf>> {
 
     file.flush().await?;
     drop(file);
-    finished.push(part_path);
+    finished.push((
+        part_path,
+        RecordingHealth {
+            missed_segments,
+            failed_segments: failed_seqs.len() as u32,
+        },
+    ));
     finish_files(finished, fmp4, opts)
 }
 
@@ -299,9 +356,13 @@ async fn load_playlist(client: &Client, playlist: &str) -> Option<String> {
     }
 }
 
-fn finish_files(paths: Vec<PathBuf>, fmp4: bool, opts: &Options) -> Result<Option<PathBuf>> {
+fn finish_files(
+    paths: Vec<(PathBuf, RecordingHealth)>,
+    fmp4: bool,
+    opts: &Options,
+) -> Result<Option<PathBuf>> {
     let mut last = None;
-    for path in paths {
+    for (path, health) in paths {
         let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if size == 0 {
             let _ = std::fs::remove_file(&path);
@@ -346,6 +407,11 @@ fn finish_files(paths: Vec<PathBuf>, fmp4: bool, opts: &Options) -> Result<Optio
                 path.clone()
             }
         };
+        if health.any() {
+            if let Err(err) = write_health(&saved, health) {
+                log::warn(&format!("cannot save the recording health: {err}"));
+            }
+        }
         last = Some(saved);
     }
     Ok(last)
@@ -443,7 +509,42 @@ fn sanitize(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{load_playlist, pause, retry_delay};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn names_the_health_file_after_the_recording() {
+        assert_eq!(
+            super::health_path(Path::new("a.mp4")),
+            PathBuf::from("a.health.json")
+        );
+        assert_eq!(
+            super::health_path(Path::new("a.ts")),
+            PathBuf::from("a.health.json")
+        );
+    }
+
+    #[test]
+    fn reads_a_health_summary_and_defaults_to_complete() {
+        let dir = std::env::temp_dir().join(format!("stripchat-health-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let video = dir.join("rec.mp4");
+        std::fs::write(&video, b"x").expect("write video");
+        assert!(!super::read_health(&video).any());
+        super::write_health(
+            &video,
+            super::RecordingHealth {
+                missed_segments: 2,
+                failed_segments: 5,
+            },
+        )
+        .expect("write health");
+        let health = super::read_health(&video);
+        assert_eq!(health.missed_segments, 2);
+        assert_eq!(health.failed_segments, 5);
+        assert_eq!(super::health_path(&video), dir.join("rec.health.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn grows_the_retry_pause_up_to_the_cap() {

@@ -167,9 +167,11 @@ folder, and prints a summary at the end. `--ffmpeg PATH` picks the binary, so
 searches by model or file name. **Model** and **Date** narrow the list, and
 **Sort** orders it by date, size, length or name. A checkbox selects a file;
 **Select all** picks every file that matches the filters. **Open selected**
-opens them in the default player. **Delete...** asks for a second click, then
-removes the files and their `.ts` twin from the disk. It reads finished files
-only, in the background, so recordings keep running. Duration comes from the file content: the
+opens them in the default player. **Recycle...** asks for a second click, then
+moves the files and their `.ts` twin to the Windows Recycle Bin. A recording
+that lost segments shows a `gaps: N` badge; a complete one shows `complete`.
+The recorder writes a small `.health.json` sidecar only when it lost a segment.
+It reads finished files only, in the background, so recordings keep running. Duration comes from the file content: the
 MP4 header, or the timestamps of a `.ts`. Other files fall back to an estimate
 from the time in the file name to the last change of the file. A `.ts` with its `.mp4` twin counts once. Preview frames are
 cached in `.ui/thumbs`; a frame is made again only when the file changes, and
